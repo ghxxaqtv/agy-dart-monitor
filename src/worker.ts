@@ -1,11 +1,15 @@
 
 import type { OrcaWorkerApi } from 'orca/worker'
 import { openBridge, pluginRoot, scopeOf, sidecarTarget, workspaceConversation, type Bridge, type BridgeFactory } from './agy-dart-bridge'
-import { conversation, errorText, normalizeChunks, normalizeDoctor, normalizeHandoff, normalizeSearch, normalizeSnapshot, num, row, text, type Row } from './normalize'
-import type { MonitorSnapshot, SnapshotRequest, Target, Toggle } from './protocol'
+import { readQuota, storedQuota, unavailableQuota } from './antigravity-quota'
+import { readPerformance } from './antigravity-telemetry'
+import { conversation, emptyPerformance, errorText, normalizeChunks, normalizeDoctor, normalizeHandoff, normalizeSearch, normalizeSnapshot, num, row, type Row } from './normalize'
+import type { AntigravityQuota, MonitorSnapshot, PerformanceSummary, SnapshotRequest, Target, Toggle } from './protocol'
 
 const STATUS_ITEM = 'agy-dart-status'
 const REFRESH_COMMAND = 'agy-dart.refresh'
+const quotaStorageKey = 'antigravity.quota'
+const quotaTtlMs = 300_000
 const toggleRoutes: Record<Toggle, string> = { active: 'toggle-active', cliFilter: 'cli-filter', readDedup: 'read-dedup' }
 
 type Focus = { cwd: string; conversationId: string }
@@ -14,10 +18,20 @@ type ViewTarget = { scope: MonitorSnapshot['scope']; conversationId: string }
 type Cached = { snapshot: MonitorSnapshot; signature: string; readAt: number }
 
 let bridgeFactory: BridgeFactory = openBridge
+let performanceReader: (id: string) => PerformanceSummary | Promise<PerformanceSummary> = readPerformance
+let quotaReader: () => AntigravityQuota | Promise<AntigravityQuota> = readQuota
 let stopWorker: (() => Promise<void>) | undefined
 
 export function setBridgeFactoryForTesting(factory: BridgeFactory = openBridge): void {
   bridgeFactory = factory
+}
+
+export function setPerformanceReaderForTesting(reader: typeof performanceReader = readPerformance): void {
+  performanceReader = reader
+}
+
+export function setQuotaReaderForTesting(reader: typeof quotaReader = readQuota): void {
+  quotaReader = reader
 }
 
 export function statusFor(snapshot: MonitorSnapshot, now = Date.now()): Status {
@@ -88,6 +102,29 @@ export default function activate(orca: OrcaWorkerApi): void {
   let lastStatus = ''
   const feeds = new Map<string, ViewTarget>()
   const cache = new Map<string, Cached>()
+  let cachedQuota: AntigravityQuota | undefined
+  let quotaHydration: Promise<void> | undefined
+  let quotaFlight: Promise<AntigravityQuota> | undefined
+
+  async function loadStoredQuota(): Promise<void> {
+    try { cachedQuota = storedQuota(await orca.storage.get(quotaStorageKey)) }
+    catch { /* Quota still works without storage. */ }
+  }
+
+  async function refreshQuota(): Promise<AntigravityQuota> {
+    let result: AntigravityQuota
+    try { result = await quotaReader() }
+    catch (error) { result = unavailableQuota(errorText(error)) }
+    if (result.available) {
+      cachedQuota = result
+      if (!stopped) {
+        try { await orca.storage.set(quotaStorageKey, result) }
+        catch { /* Keep the in-memory result if persistence is unavailable. */ }
+      }
+      return result
+    }
+    return cachedQuota ? { ...cachedQuota, error: result.error || 'Could not refresh Antigravity quota' } : result
+  }
 
   function enqueue<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     const next = queue.then(() => {
@@ -167,7 +204,12 @@ export default function activate(orca: OrcaWorkerApi): void {
         orca.log('agy-dart indexed sources: ' + errorText(error))
         return []
       })
-      next = normalizeSnapshot({ ...base, conversationId: id, stats, diag, watchdog, safety: report, sources, version: source.version })
+      let performance = emptyPerformance
+      if (id) {
+        try { performance = await performanceReader(id) }
+        catch { /* Optional telemetry must not interrupt the snapshot. */ }
+      }
+      next = normalizeSnapshot({ ...base, conversationId: id, stats, diag, watchdog, safety: report, sources, performance, version: source.version })
     } catch (error) {
       next = normalizeSnapshot({ ...base, conversationId: target.conversationId, installed: source !== undefined,
         version: source?.version, error: errorText(error) })
@@ -279,6 +321,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       watch(ctx.panel.id, target)
       return snapshot(target, await readFocus(), input?.forceRefresh === true, 1000)
     }, ctx.signal)),
+    orca.panels.handle('monitor.quota', async input => {
+      await (quotaHydration ??= loadStoredQuota())
+      if (quotaFlight) return quotaFlight
+      if (input?.forceRefresh !== true && cachedQuota && Date.now() - cachedQuota.fetchedAt < quotaTtlMs) return cachedQuota
+      quotaFlight = refreshQuota().finally(() => { quotaFlight = undefined })
+      return quotaFlight
+    }),
     orca.panels.handle('monitor.toggle', (input, ctx) => enqueue(async () => {
       if (!Object.hasOwn(toggleRoutes, input.target) || (input.enabled !== undefined && typeof input.enabled !== 'boolean')) {
         throw new Error('Invalid protection setting')

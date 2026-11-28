@@ -5,7 +5,7 @@ import {
   Tab, Table, Tabs, Text, env, files, plugin, read, set, settings, type PanelContext, type Tone
 } from 'orca'
 import type {
-  CacheWarmth, DoctorResponse, HandoffResponse, MonitorSnapshot, Scope, SearchResponse,
+  AntigravityQuota, CacheWarmth, DoctorResponse, HandoffResponse, MonitorSnapshot, Scope, SearchResponse,
   SourceChunksResponse, Toggle
 } from './protocol'
 
@@ -16,6 +16,9 @@ const automaticOption = '@auto'
 const tab = atom('overview')
 const locale = atom('auto')
 const busy = atom('')
+const quota = atom<AntigravityQuota | null>(null)
+const quotaBusy = atom(false)
+const quotaError = atom('')
 const error = atom('')
 const notice = atom('')
 const query = atom('')
@@ -33,6 +36,10 @@ function language(): 'zh-CN' | 'en' {
 const l = (en: string, zh: string) => language() === 'zh-CN' ? zh : en
 const count = (n: number) => n.toLocaleString(language())
 const pct = (n: number) => n.toLocaleString(language(), { maximumFractionDigits: 1 }) + '%'
+const decimal = (n: number) => n.toLocaleString(language(), { minimumFractionDigits: 1, maximumFractionDigits: 1 })
+const duration = (ms: number | null) => ms === null ? '—' : decimal(ms / 1000) + l('s', '秒')
+const rate = (tokensPerSec: number | null) => tokensPerSec === null ? '—' : decimal(tokensPerSec) + l(' tok/s', ' 词元/秒')
+const withAverage = (latest: string, avg: string) => latest + (avg === '—' ? '' : l(' (avg ', '（平均 ') + avg + l(')', '）'))
 const bytes = (n: number) => n >= 1024 ** 2
   ? (n / 1024 ** 2).toLocaleString(language(), { maximumFractionDigits: 1 }) + ' MiB'
   : n >= 1024 ? (n / 1024).toLocaleString(language(), { maximumFractionDigits: 1 }) + ' KiB' : count(n) + ' B'
@@ -92,6 +99,22 @@ async function run(name: string, action: () => Promise<void>): Promise<void> {
   finally { set(busy, '') }
 }
 
+async function refreshQuota(forceRefresh: boolean, signal?: AbortSignal): Promise<void> {
+  if (read(quotaBusy)) return
+  set(quotaBusy, true)
+  set(quotaError, '')
+  try {
+    const next = await plugin.request('monitor.quota', { forceRefresh }, { signal, timeoutMs: 35_000 })
+    if (signal?.aborted) return
+    if (next.available || !read(quota)?.available) set(quota, next)
+    set(quotaError, next.error ?? '')
+  } catch (cause) {
+    if (!signal?.aborted) set(quotaError, cause instanceof Error ? cause.message : String(cause))
+  } finally {
+    if (!signal?.aborted) set(quotaBusy, false)
+  }
+}
+
 export function setup(ctx: PanelContext): void {
   const updateLocale = async () => {
     const next = await settings.get('locale').catch(() => 'auto')
@@ -106,6 +129,7 @@ export function setup(ctx: PanelContext): void {
     const next = await plugin.request('monitor.snapshot', target(), { signal: ctx.signal })
     if (!ctx.signal.aborted) updateSnapshot(next)
   })
+  void refreshQuota(false, ctx.signal)
 }
 
 function selectTarget(nextScope: Scope, id = '') {
@@ -213,7 +237,7 @@ function Alerts({ data }: { data: MonitorSnapshot }) {
         </Callout>
       )}
       {incident && (
-        <Callout title={l('Stall Watchdog', '卡顿监视器')} tone={incident.stall === 'suspect' ? 'warning' : 'danger'} icon="activity">
+        <Callout title={l('Stall Watchdog', '卡顿监视器')} tone={incident.stall === 'suspect' ? 'warning' : 'danger'} icon="warning">
           <Stack gap="xs">
             <Text>{incident.title} · {stallLabel(incident.stall)}{stalled.length > 1 ? ' +' + (stalled.length - 1) : ''}</Text>
             <Row wrap gap="xs">
@@ -238,8 +262,45 @@ function stallLabel(stall: MonitorSnapshot['sessions'][number]['stall']) {
   return ''
 }
 
+function QuotaCard() {
+  const data = read(quota)
+  const loading = read(quotaBusy)
+  const problem = read(quotaError)
+  return (
+    <Card title={l('Antigravity Quota', 'Antigravity 额度用量')}>
+      <Stack gap="xs">
+        <Row gap="xs" wrap align="center" justify="between">
+          <Button size="sm" variant="outline" icon="refresh" disabled={loading} onPress={() => refreshQuota(true)}>
+            {loading ? l('Refreshing…', '刷新中…') : l('Refresh', '刷新')}
+          </Button>
+          {!!data?.fetchedAt && <Text muted size="xs">{l('Updated', '已更新')} <RelativeTime at={data.fetchedAt} /></Text>}
+        </Row>
+        {data?.items.map((item, index) => {
+          const group = item.group === 'Claude and GPT models' ? 'Claude & GPT' : item.group
+          const window = item.windowKind === 'five_hour' ? l('5 hours', '5小时') : item.windowKind === 'weekly' ? l('Weekly', '每周') : item.window
+          const label = group + ' · ' + window
+          return (
+            <Stack gap="xs" key={index}>
+              <Row gap="xs" wrap align="center" justify="between">
+                <Text size="sm" weight="medium">{label}</Text>
+                <Badge tone={item.remainingPct >= 50 ? 'success' : item.remainingPct >= 20 ? 'warning' : 'danger'}>{pct(item.remainingPct) + l(' left', ' 剩余')}</Badge>
+              </Row>
+              <Progress label={label + l(' remaining', '剩余')} labelHidden value={item.remainingPct} />
+              <Text muted size="xs">{item.resetAtTs ? <>{l('Resets', '重置')} <RelativeTime at={item.resetAtTs} /></> : l('Not started', '未开始')}</Text>
+            </Stack>
+          )
+        })}
+        {!data?.items.length && (loading ? <Spinner label={l('Loading quota…', '正在加载额度…')} />
+          : <Text muted>{l('Antigravity quota is unavailable.', '暂无 Antigravity 额度数据。')}</Text>)}
+        {problem && <Text size="xs" muted>{l('Quota refresh failed', '额度刷新失败')} · {problem}</Text>}
+      </Stack>
+    </Card>
+  )
+}
+
 function Overview({ data }: { data: MonitorSnapshot }) {
-  const { context, cache, savings } = data
+  const { context, cache, performance, savings } = data
+  const latest = performance.latest
   const labels: Record<string, string> = {
     user: l('User input', '用户输入'), thinking: l('Reasoning', '推理'),
     assistant: l('Assistant', '助手'), toolCalls: l('Tool calls', '工具调用'),
@@ -270,6 +331,16 @@ function Overview({ data }: { data: MonitorSnapshot }) {
           ]} />
         </Stack>
       </Card>
+      <Card title={l('Session Performance', '会话性能')}>
+        {performance.available && latest ? <KeyValue items={[
+          { label: l('TTFT', '首字延迟'), value: withAverage(duration(latest.ttftMs), duration(performance.avgTtftMs)) },
+          { label: l('Generation Speed', '生成速度'), value: withAverage(rate(latest.genTokensPerSec), rate(performance.avgGenTokensPerSec)) },
+          { label: l('End-to-End Speed', '端到端速度'), value: withAverage(rate(latest.effectiveTokensPerSec), rate(performance.avgEffectiveTokensPerSec)) },
+          { label: l('Turn Duration', '轮次耗时'), value: withAverage(duration(latest.totalMs), duration(performance.avgTurnMs)) },
+          { label: l('Output / Thinking', '输出 / 推理词元'), value: count(performance.totalOutputTokens) + ' / ' + count(performance.totalThinkingTokens) }
+        ]} /> : <Text muted>{l('No session performance data yet.', '暂无本会话性能数据。')}</Text>}
+      </Card>
+      <QuotaCard />
       <Card title={l('Token & Noise Savings', '词元节省与降噪')}>
         <KeyValue items={[
           { label: l('Kept out of context', '已拦截上下文'), value: bytes(savings.bytes) },
@@ -286,6 +357,20 @@ function Overview({ data }: { data: MonitorSnapshot }) {
         {data.composition.length > 0 ? <KeyValue items={data.composition.map(c => ({
           label: labels[c.kind] || c.kind, value: count(c.tokens) + ' · ' + pct(c.percent)
         }))} /> : <Text muted>{l('No composition data yet.', '暂无组成数据。')}</Text>}
+      </Collapsible>
+      <Collapsible title={l('Recent Performance Turns', '近期性能轮次')} description={count(performance.turns)}>
+        <Table maxHeight="sm" label={l('Recent Performance Turns', '近期性能轮次')} emptyText={l('No measured turns.', '暂无已测量轮次。')}
+          columns={[
+            { key: 'step', label: l('Step', '步骤'), width: 'xs' },
+            { key: 'ttft', label: l('TTFT', '首字延迟'), width: 'xs' },
+            { key: 'speed', label: l('Speed', '生成速度'), width: 'auto' },
+            { key: 'total', label: l('Total', '总耗时'), width: 'xs' },
+            { key: 'output', label: l('Output', '输出'), width: 'xs' }
+          ]}
+          rows={performance.recentTurns.map(turn => ({ key: String(turn.stepIndex), cells: {
+            step: turn.stepIndex, ttft: duration(turn.ttftMs), speed: rate(turn.genTokensPerSec),
+            total: duration(turn.totalMs), output: count(turn.outputTokens)
+          } }))} />
       </Collapsible>
       <Collapsible title={l('Recent Cache Turns', '近期缓存轮次')} description={count(data.recentTurns.length)}>
         <Table maxHeight="sm" label={l('Recent Cache Turns', '近期缓存轮次')} emptyText={l('No turns recorded.', '暂无轮次记录。')}

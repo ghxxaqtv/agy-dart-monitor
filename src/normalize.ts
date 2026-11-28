@@ -1,5 +1,5 @@
 
-import type { CacheWarmth, DoctorResponse, HandoffResponse, MonitorSnapshot, SafetySeverity, Scope, SearchResponse, Session, SourceChunksResponse } from './protocol'
+import type { CacheWarmth, DoctorResponse, HandoffResponse, MonitorSnapshot, PerformanceSummary, SafetySeverity, Scope, SearchResponse, Session, SourceChunksResponse } from './protocol'
 
 export type Row = Record<string, unknown>
 
@@ -62,13 +62,27 @@ function expiryFor(diag: Row): number {
     ? plannerTs + ttlMs : num(row(diag.ttlKeepalive).estimatedExpireTs)
 }
 
+export const recentPerformanceLimit = 15
+export const emptyPerformance: PerformanceSummary = {
+  available: false, turns: 0, latest: null, avgTtftMs: null, p50TtftMs: null,
+  avgGenTokensPerSec: null, avgEffectiveTokensPerSec: null, avgTurnMs: null,
+  totalOutputTokens: 0, totalThinkingTokens: 0, recentTurns: []
+}
+
+function snapshotText(value: unknown, max = 128): string {
+  const clean = text(value, max)
+  // Repeated quotes or backslashes can double the serialized size of a bounded string.
+  return Buffer.byteLength(JSON.stringify(clean)) <= max + 2 ? clean : text(clean, Math.floor(max / 2))
+}
+
 export function normalizeSnapshot({
   pluginPath, scope, requestedConversationId, conversationId, stats = {}, diag = {},
-  watchdog = {}, safety = {}, sources = [], version = '', installed = true, error, now = Date.now()
+  watchdog = {}, safety = {}, sources = [], performance = emptyPerformance,
+  version = '', installed = true, error, now = Date.now()
 }: {
   pluginPath: string; scope: Scope; requestedConversationId: string; conversationId: string
   stats?: Row; diag?: Row; watchdog?: Row; safety?: Row; sources?: Row[]; version?: string
-  installed?: boolean; error?: string; now?: number
+  performance?: PerformanceSummary; installed?: boolean; error?: string; now?: number
 }): MonitorSnapshot {
   const selected = [row(watchdog.current), ...rows(watchdog.sessions, 20)]
     .find(s => conversation(s.conversationId) === conversationId && conversationId)
@@ -92,8 +106,8 @@ export function normalizeSnapshot({
     const knownExpiry = sessionExpiry || (id === ka.conversationId ? num(ka.estimatedExpireTs) : 0)
     const sessionCache = s.ttlStatus ?? s.cacheTemperature
     sessions.push({
-      id, title: text(s.convTitle, 100) || id, workspace: text(s.workspaceLabel, 64),
-      phase: text(s.phase, 32),
+      id, title: snapshotText(s.convTitle, 100) || id, workspace: snapshotText(s.workspaceLabel, 64),
+      phase: snapshotText(s.phase, 32),
       contextPct: num(s.windowTokens) > 0 ? contextPercent(num(s.contextTokens), num(s.windowTokens)) : null,
       cache: id === conversationId && diag.transcriptFound === true ? cacheWarmth
         : knownExpiry || sessionCache ? warmth(sessionCache, knownExpiry, now) : null,
@@ -113,20 +127,21 @@ export function normalizeSnapshot({
   const saved = stats.keptOutBytes === undefined
     ? Math.max(0, num(stats.totalRawBytes) - num(stats.totalReturnedBytes)) : num(stats.keptOutBytes)
   return {
-    installed, pluginPath: text(pluginPath, 1024), ...(error ? { error: text(error, 500) } : {}),
-    scope, requestedConversationId, conversationId, version: text(stats.version) || text(version),
+    installed, pluginPath: snapshotText(pluginPath, 1024), ...(error ? { error: snapshotText(error, 500) } : {}),
+    scope, requestedConversationId, conversationId, version: snapshotText(stats.version) || snapshotText(version),
     protection: {
       active: installed && stats.isPaused !== true,
       cliFilter: installed && stats.cliFilterEnabled !== false,
       readDedup: installed && stats.readDedupEnabled !== false,
       cutoffBytes: stats.cutoffBytes === undefined ? 45 * 1024 : num(stats.cutoffBytes)
     },
-    context: { tokens, windowTokens, percent: contextPercent(tokens, windowTokens), model: text(diag.currentModel) || text(row(diag.modelProfile).id) || text(selected?.model) },
+    context: { tokens, windowTokens, percent: contextPercent(tokens, windowTokens), model: snapshotText(diag.currentModel) || snapshotText(row(diag.modelProfile).id) || snapshotText(selected?.model) },
     cache: {
       warmth: cacheWarmth, estimatedExpireTs: expiry,
       hitRatePct: percent(num(diag.weightedHitRate) * 100),
       tailReprocessTokens: num(row(diag.ttlKeepalive).tailReprocessTokens) || num(row(watchdog.ttlKeepalive).tailReprocessTokens)
     },
+    performance: { ...performance, recentTurns: performance.recentTurns.slice(-recentPerformanceLimit) },
     savings: {
       bytes: saved,
       tokens: stats.tokensKeptOut === undefined ? Math.round(saved / 4) : num(stats.tokensKeptOut),
@@ -138,23 +153,23 @@ export function normalizeSnapshot({
     composition: compositionRows,
     recentTurns: rows(diag.recentTurns, 15, true).map(t => ({
       turn: num(t.turn), tokens: num(t.ctxTokens), hitRatePct: percent(num(t.hitRate) * 100),
-      tool: text(t.triggerTool, 48), bust: t.isBust === true
+      tool: snapshotText(t.triggerTool, 48), bust: t.isBust === true
     })),
     sessions,
     safety: {
-      severity: severity(safety.severity), status: text(safety.status, 48),
-      summaryEn: text(safety.summaryEn, 400), summaryZh: text(safety.summaryZh, 400),
-      guidance: rows(safety.actions, 4).map(a => ({ en: text(a.labelEn, 200), zh: text(a.labelZh, 200) })),
+      severity: severity(safety.severity), status: snapshotText(safety.status, 48),
+      summaryEn: snapshotText(safety.summaryEn, 400), summaryZh: snapshotText(safety.summaryZh, 400),
+      guidance: rows(safety.actions, 4).map(a => ({ en: snapshotText(a.labelEn, 200), zh: snapshotText(a.labelZh, 200) })),
       prechecks: num(safetyWindow.precheckCount), heavyReviews: num(safetyWindow.heavyReviewCount),
       recentHeavyReviews: num(safetyWindow.recentHeavyBurst5m),
       rateLimits: num(safetyWindow.rateLimit429Count) + num(safetyWindow.fallbackEscalationCount),
       heavyEvents: rows(safety.recentHeavyEvents, 10, true).map(e => ({
-        at: text(e.ts, 32), model: text(e.model, 48), reason: text(e.reason, 64), chars: num(e.chars)
+        at: snapshotText(e.ts, 32), model: snapshotText(e.model, 48), reason: snapshotText(e.reason, 64), chars: num(e.chars)
       }))
     },
     sources: sources.slice(0, 25).flatMap(s => {
       const id = text(s.id, 96)
-      return id ? [{ id, title: text(s.label, 96) || id, bytes: num(s.bytes_total), chunks: num(s.chunk_count) }] : []
+      return id ? [{ id, title: snapshotText(s.label, 96) || id, bytes: num(s.bytes_total), chunks: num(s.chunk_count) }] : []
     })
   }
 }

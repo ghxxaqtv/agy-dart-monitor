@@ -17,6 +17,41 @@ export type Session = {
 }
 
 export type IndexedSource = { id: string; title: string; bytes: number; chunks: number }
+export type PerformanceTurn = {
+  stepIndex: number
+  at: number
+  ttftMs: number | null
+  genMs: number | null
+  totalMs: number
+  outputTokens: number
+  thinkingTokens: number
+  responseTokens: number
+  genTokensPerSec: number | null
+  effectiveTokensPerSec: number | null
+}
+export type PerformanceSummary = {
+  available: boolean
+  turns: number
+  latest: PerformanceTurn | null
+  avgTtftMs: number | null
+  p50TtftMs: number | null
+  avgGenTokensPerSec: number | null
+  avgEffectiveTokensPerSec: number | null
+  avgTurnMs: number | null
+  totalOutputTokens: number
+  totalThinkingTokens: number
+  recentTurns: PerformanceTurn[]
+}
+export type QuotaItem = {
+  group: string
+  window: string
+  windowKind: 'five_hour' | 'weekly' | 'other'
+  remainingPct: number
+  usedPct: number
+  resetAtTs: number | null
+}
+export type AntigravityQuota = { available: boolean; items: QuotaItem[]; fetchedAt: number; error?: string }
+
 export type MonitorSnapshot = {
   installed: boolean
   pluginPath: string
@@ -28,6 +63,7 @@ export type MonitorSnapshot = {
   protection: { active: boolean; cliFilter: boolean; readDedup: boolean; cutoffBytes: number }
   context: { tokens: number; windowTokens: number; percent: number; model: string }
   cache: { warmth: CacheWarmth; estimatedExpireTs: number; hitRatePct: number; tailReprocessTokens: number }
+  performance: PerformanceSummary
   savings: {
     bytes: number; tokens: number; percent: number
     cliFilterBytes: number; readDedupBytes: number; fastToolsBytes: number
@@ -84,6 +120,7 @@ export type DoctorResponse = {
 declare module 'orca' {
   interface PluginRequests {
     'monitor.snapshot': { input: SnapshotRequest; output: MonitorSnapshot }
+    'monitor.quota': { input: { forceRefresh?: boolean }; output: AntigravityQuota }
     'monitor.toggle': { input: Target & { target: Toggle; enabled?: boolean }; output: MonitorSnapshot }
     'monitor.setCutoff': { input: Target & { cutoffBytes: number }; output: MonitorSnapshot }
     'monitor.search': { input: Target & { query: string; sourceId?: string }; output: SearchResponse }

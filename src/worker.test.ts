@@ -1,13 +1,27 @@
 
 import { mock } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
-import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import { bindRoutes } from './agy-dart-bridge'
-import { normalizeHandoff, normalizeSearch, normalizeSnapshot, type Row } from './normalize'
+import { emptyPerformance, normalizeHandoff, normalizeSearch, normalizeSnapshot, type Row } from './normalize'
+import type { AntigravityQuota, PerformanceSummary, PerformanceTurn } from './protocol'
 import * as main from './worker'
 
 const id = 'agy-session-1'
 const cooldown = 360_000
+const measuredTurn: PerformanceTurn = {
+  stepIndex: 15, at: 1_790_000_000_000, ttftMs: 900, genMs: 1000, totalMs: 1900, outputTokens: 150,
+  thinkingTokens: 20, responseTokens: 130, genTokensPerSec: 150, effectiveTokensPerSec: 78.9
+}
+const performance: PerformanceSummary = {
+  available: true, turns: 1, latest: measuredTurn, avgTtftMs: 900, p50TtftMs: 900,
+  avgGenTokensPerSec: 150, avgEffectiveTokensPerSec: 78.9, avgTurnMs: 1900,
+  totalOutputTokens: 150, totalThinkingTokens: 20, recentTurns: [measuredTurn]
+}
+const quotaSample: AntigravityQuota = {
+  available: true, fetchedAt: Date.now(), items: [{ group: 'Gemini Models', window: 'Weekly Limit Remaining',
+    windowKind: 'weekly', remainingPct: 88, usedPct: 12, resetAtTs: null }]
+}
 const focus = {
   'workspace.readContext': { workspaceId: 'ws', branch: 'main', displayName: 'Dev', terminals: [] },
   'workspace.list': { workspaces: [{ id: 'ws', name: 'Dev', kind: 'folder', path: 'D:/dev', branch: 'main', hostId: null }], truncated: false },
@@ -59,6 +73,10 @@ test('dispatches the sidecar adapter and normalizes route data through the worke
     listSources: async () => [{ id: 'src-1', label: 'Readme', bytes_total: 4000, chunk_count: 1 }],
     close: () => { closed++ }
   }))
+  main.setPerformanceReaderForTesting(conversationId => {
+    assert.equal(conversationId, id)
+    return performance
+  })
   const host = mockHost({ results: focus })
   const worker = await mountWorker(main, { host })
   try {
@@ -70,6 +88,7 @@ test('dispatches the sidecar adapter and normalizes route data through the worke
     assert.equal(snapshot.cache.hitRatePct, 87)
     assert.equal(snapshot.savings.tokens, 6000)
     assert.equal(snapshot.sources[0]?.title, 'Readme')
+    assert.deepEqual(snapshot.performance, performance)
     assert.deepEqual(snapshot.composition, [{ kind: 'fileReads', tokens: 580, percent: 20 }])
     assert.deepEqual(calls.find(call => call.route === 'stats')?.body,
       { cwd: 'D:/dev', scope: 'conversation', conversationId: id, conversationConfirmed: true })
@@ -103,9 +122,14 @@ test('dispatches the sidecar adapter and normalizes route data through the worke
     await worker.command('agy-dart.refresh')
     assert.ok(worker.posts.length > postCount)
     assert.deepEqual(worker.refusals, [])
+    main.setPerformanceReaderForTesting(() => { throw new Error('SQLite busy') })
+    const noPerformance = await worker.request('monitor.snapshot', { forceRefresh: true })
+    assert.equal(noPerformance.error, undefined)
+    assert.deepEqual(noPerformance.performance, emptyPerformance)
   } finally {
     await worker.deactivate()
     main.setBridgeFactoryForTesting()
+    main.setPerformanceReaderForTesting()
   }
   assert.equal(closed, 1)
 })
@@ -154,13 +178,26 @@ test('prioritizes safety, context, stall, cache and paused state in the status b
 
 test('bounds every preview and snapshot payload', () => {
   const huge = '文'.repeat(6000)
-  const many = Array.from({ length: 75 }, (_, i) => ({ id: 'source-' + i, conversationId: 'session-' + i, label: huge, convTitle: huge, triggerTool: huge, reason: huge }))
+  const escaped = '\\'.repeat(6000)
+  const large = 1.2345678901234568e120
+  const many = Array.from({ length: 75 }, (_, i) => ({
+    id: escaped, conversationId: 's'.repeat(120) + i, label: escaped, convTitle: escaped,
+    workspaceLabel: escaped, phase: escaped, triggerTool: escaped, reason: escaped, ts: escaped,
+    model: escaped, turn: large, ctxTokens: large, hitRate: large, bytes_total: large, chunk_count: large,
+    labelEn: escaped, labelZh: escaped
+  }))
   const snapshot = normalizeSnapshot({
-    scope: 'global', pluginPath: huge, requestedConversationId: '', conversationId: '',
-    diag: { recentTurns: many }, watchdog: { sessions: many }, safety: { recentHeavyEvents: many, summaryZh: huge },
-    sources: many
+    scope: 'global', pluginPath: escaped, requestedConversationId: '', conversationId: '', error: escaped, version: escaped,
+    diag: { recentTurns: many, currentModel: escaped }, watchdog: { sessions: many },
+    safety: { actions: many, recentHeavyEvents: many, summaryEn: escaped, summaryZh: escaped, status: escaped },
+    sources: many, performance: {
+      ...performance, turns: many.length,
+      recentTurns: many.map((_, stepIndex) => ({ ...measuredTurn, stepIndex }))
+    }
   })
   assert.equal(snapshot.recentTurns.length, 15)
+  assert.equal(snapshot.performance.recentTurns.length, 15)
+  assert.equal(snapshot.performance.recentTurns[0]?.stepIndex, 60)
   assert.equal(snapshot.sessions.length, 20)
   assert.equal(snapshot.safety.heavyEvents.length, 10)
   assert.equal(snapshot.sources.length, 25)
@@ -185,6 +222,7 @@ test('coalesces context events, reloads the bridge for settings changes, and sto
       close: () => { closed++ }
     }
   })
+  main.setPerformanceReaderForTesting(() => emptyPerformance)
   mock.timers.enable({ apis: ['setTimeout'] })
   const host = mockHost({ settings: { pollIntervalSec: 2 } })
   const worker = await mountWorker(main, { host })
@@ -221,6 +259,7 @@ test('coalesces context events, reloads the bridge for settings changes, and sto
   } finally {
     await worker.deactivate()
     main.setBridgeFactoryForTesting()
+    main.setPerformanceReaderForTesting()
     const before = reads
     mock.timers.tick(120_000)
     await setImmediate()
@@ -228,4 +267,87 @@ test('coalesces context events, reloads the bridge for settings changes, and sto
     assert.equal(reads, before)
   }
   assert.equal(closed, 2)
+})
+
+test('shares concurrent quota requests without blocking snapshots and persists fresh quota across activations', async () => {
+  let executions = 0
+  let resolve!: (quota: AntigravityQuota) => void
+  const promise = new Promise<AntigravityQuota>(done => { resolve = done })
+  const sample = { ...quotaSample, fetchedAt: Date.now() }
+  main.setQuotaReaderForTesting(() => { executions++; return promise })
+  main.setBridgeFactoryForTesting(async () => ({
+    version: '1.9.4', request: async () => ({}), listSources: async () => [], close() {}
+  }))
+  const host = mockHost()
+  let worker = await mountWorker(main, { host })
+  try {
+    const initial = worker.request('monitor.quota', { forceRefresh: false })
+    const concurrent = worker.request('monitor.quota', { forceRefresh: true })
+    const snapshot = await worker.request('monitor.snapshot', {})
+    assert.equal(snapshot.installed, true)
+    assert.equal(executions, 1)
+    resolve(sample)
+    assert.deepEqual(await Promise.all([initial, concurrent]), [sample, sample])
+    assert.deepEqual(await worker.request('monitor.quota', {}), sample)
+    assert.equal(executions, 1)
+    assert.deepEqual(host.data().storage['antigravity.quota'], sample)
+    assert.deepEqual(worker.refusals, [])
+
+    await worker.deactivate()
+    worker = await mountWorker(main, { host })
+    assert.deepEqual(await worker.request('monitor.quota', {}), sample)
+    assert.equal(executions, 1)
+    const refreshed = { ...sample, fetchedAt: sample.fetchedAt + 100 }
+    main.setQuotaReaderForTesting(() => { executions++; return refreshed })
+    const cached = worker.request('monitor.quota', { forceRefresh: false })
+    const forced = worker.request('monitor.quota', { forceRefresh: true })
+    assert.deepEqual(await Promise.all([cached, forced]), [sample, refreshed])
+    assert.equal(executions, 2)
+    assert.deepEqual(host.data().storage['antigravity.quota'], refreshed)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    resolve(sample)
+    await worker.deactivate()
+    main.setBridgeFactoryForTesting()
+    main.setQuotaReaderForTesting()
+  }
+})
+
+test('refreshes expired quota and falls back to stored balances when the reader fails', async () => {
+  const stale = { ...quotaSample, fetchedAt: Date.now() - 300_001 }
+  main.setQuotaReaderForTesting(() => { throw new Error('Quota CLI timed out') })
+  const host = mockHost({
+    settings: { agyDartPluginPath: '__nonexistent_agy_dart_path__' }, storage: { 'antigravity.quota': stale }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    assert.deepEqual(await worker.request('monitor.quota', {}), { ...stale, error: 'Quota CLI timed out' })
+    assert.deepEqual(host.data().storage['antigravity.quota'], stale)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    main.setQuotaReaderForTesting()
+  }
+})
+
+test('returns quota reader errors with no cache and tolerates storage failures', async () => {
+  const failStorage = () => { throw hostError('action_failed', 'Storage offline') }
+  const host = mockHost({
+    settings: { agyDartPluginPath: '__nonexistent_agy_dart_path__' },
+    results: { 'storage.get': failStorage, 'storage.set': failStorage }
+  })
+  main.setQuotaReaderForTesting(() => ({ available: false, items: [], fetchedAt: 0, error: 'agy executable not found' }))
+  const worker = await mountWorker(main, { host })
+  try {
+    assert.deepEqual(await worker.request('monitor.quota', {}), {
+      available: false, items: [], fetchedAt: 0, error: 'agy executable not found'
+    })
+    main.setQuotaReaderForTesting(() => quotaSample)
+    assert.deepEqual(await worker.request('monitor.quota', {}), quotaSample)
+    assert.deepEqual(await worker.request('monitor.quota', {}), quotaSample)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    main.setQuotaReaderForTesting()
+  }
 })

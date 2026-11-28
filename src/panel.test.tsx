@@ -1,7 +1,23 @@
 
+import { setImmediate } from 'node:timers/promises'
 import { assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
+import { parseQuota } from './antigravity-quota'
+import { emptyPerformance } from './normalize'
 import * as panel from './panel'
-import type { MonitorSnapshot } from './protocol'
+import type { AntigravityQuota, MonitorSnapshot, PerformanceTurn } from './protocol'
+
+const performanceTurn: PerformanceTurn = {
+  stepIndex: 37, at: Date.now(), ttftMs: 6900, genMs: 10_000, totalMs: 16_900, outputTokens: 1508,
+  thinkingTokens: 432, responseTokens: 1076, genTokensPerSec: 150.8, effectiveTokensPerSec: 89.2
+}
+const quota: AntigravityQuota = {
+  available: true, fetchedAt: Date.now(), items: parseQuota([
+    'Gemini Models\tFive Hour Limit Remaining\t84%\t2026-11-28T05:26:10Z',
+    'Gemini Models\tWeekly Limit Remaining\t20%\t2026-12-03T07:03:44Z',
+    'Claude and GPT models\tWeekly Limit Remaining\t19%\t1970-01-01T00:00:00Z'
+  ].join('\n'))
+}
+const noQuota: AntigravityQuota = { available: false, items: [], fetchedAt: 0 }
 
 const snapshot: MonitorSnapshot = {
   installed: true, pluginPath: 'C:/agy-dart', version: '1.9.4', scope: 'conversation',
@@ -9,6 +25,11 @@ const snapshot: MonitorSnapshot = {
   protection: { active: true, cliFilter: true, readDedup: true, cutoffBytes: 46080 },
   context: { tokens: 120_000, windowTokens: 1_000_000, percent: 12, model: 'Gemini Pro' },
   cache: { warmth: 'warm', estimatedExpireTs: Date.now() + 360_000, hitRatePct: 84.5, tailReprocessTokens: 2000 },
+  performance: {
+    available: true, turns: 2, latest: performanceTurn, recentTurns: [performanceTurn], avgTtftMs: 7100,
+    p50TtftMs: 7100, avgGenTokensPerSec: 165.2, avgEffectiveTokensPerSec: 95, avgTurnMs: 15_500,
+    totalOutputTokens: 3000, totalThinkingTokens: 700
+  },
   savings: { bytes: 8192, tokens: 2048, percent: 24, cliFilterBytes: 2048, readDedupBytes: 2000, fastToolsBytes: 1024, interceptions: 4, sources: 1, chunks: 2 },
   composition: [{ kind: 'fileReads', tokens: 1024, percent: 40 }],
   recentTurns: [{ turn: 3, tokens: 120_000, hitRatePct: 80, tool: 'read_file', bust: false }],
@@ -21,13 +42,10 @@ const snapshot: MonitorSnapshot = {
 }
 
 async function dispose(view: TestPanel) {
-  try {
-    assert.deepEqual(view.errors, [])
-    assert.deepEqual(view.refusals, [])
-    assert.deepEqual(view.warnings, [])
-  } finally {
-    await view.unmount()
-  }
+  await view.unmount()
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  assert.deepEqual(view.warnings, [])
 }
 
 const tabs = { label: 'Monitor sections' }
@@ -38,6 +56,7 @@ test('shows overview, changes tabs, switches conversations and requests scoped c
   const host = mockHost({
     results: { 'files.saveAs': { status: 'saved' } },
     requests: {
+      'monitor.quota': noQuota,
       'monitor.snapshot': input => {
         calls.push(['snapshot', input])
         return { ...data, scope: input.scope ?? 'conversation', requestedConversationId: input.conversationId ?? '',
@@ -133,6 +152,7 @@ test('renders safety alerts with guidance and opens a safety handoff', async () 
   const host = mockHost({
     requests: {
       'monitor.snapshot': snapshot,
+      'monitor.quota': noQuota,
       'monitor.handoff': input => ({ markdown: '# Safety brief', summary: '', truncated: false, hasSafetyContext: input.includeSafety === true })
     }
   })
@@ -162,13 +182,115 @@ test('renders a localized installation empty state', async () => {
     locale: 'zh-SG',
     host: mockHost({
       settings: { locale: 'auto' },
-      requests: { 'monitor.snapshot': { ...snapshot, installed: false, error: 'Missing file' } }
+      requests: { 'monitor.snapshot': { ...snapshot, installed: false, error: 'Missing file' }, 'monitor.quota': noQuota }
     })
   })
   try {
     assert.ok(view.find({ type: 'Heading', text: 'agy-dart 上下文' }))
     assert.ok(view.find({ type: 'EmptyState', label: '未安装 agy-dart' }))
     assert.equal(view.find({ type: 'Tabs' }), null)
+  } finally {
+    await dispose(view)
+  }
+})
+
+test('shows session measurements, expands recent performance turns, and handles empty performance', async () => {
+  const view = await mount(panel, { host: mockHost({ requests: { 'monitor.snapshot': snapshot, 'monitor.quota': noQuota } }) })
+  try {
+    assert.ok(view.find({ type: 'Card', label: 'Session Performance' }))
+    const overview = JSON.stringify(view.tree())
+    assert.match(overview, /TTFT.*6\.9s \(avg 7\.1s\)/)
+    assert.match(overview, /Generation Speed.*150\.8 tok\/s \(avg 165\.2 tok\/s\)/)
+    assert.match(overview, /End-to-End Speed.*89\.2 tok\/s \(avg 95\.0 tok\/s\)/)
+    assert.match(overview, /Turn Duration.*16\.9s \(avg 15\.5s\)/)
+    assert.match(overview, /Output \/ Thinking.*3,000 \/ 700/)
+    assert.equal(view.find({ type: 'Collapsible', label: 'Recent Performance Turns' })?.props.description, '2')
+    await view.toggle({ label: 'Recent Performance Turns' })
+    const table = { type: 'Table', label: 'Recent Performance Turns' }
+    assert.deepEqual(view.rowsOf(table), ['37'])
+    assert.deepEqual(view.find(table)?.props.rows, [{ key: '37', cells: {
+      step: 37, ttft: '6.9s', speed: '150.8 tok/s', total: '16.9s', output: '1,508'
+    } }])
+    await view.post('monitor.updated', { ...snapshot, performance: emptyPerformance })
+    assert.ok(view.find({ text: 'No session performance data yet.' }))
+    assert.deepEqual(view.rowsOf(table), [])
+  } finally {
+    await dispose(view)
+  }
+})
+
+test('loads quota on setup and retains balances on a failed refresh', async () => {
+  const requests: { forceRefresh?: boolean }[] = []
+  let finishRefresh!: () => void
+  const quotaInFlight = new Promise<void>(resolve => { finishRefresh = resolve })
+  const host = mockHost({ requests: {
+    'monitor.snapshot': snapshot,
+    'monitor.quota': async input => {
+      requests.push(input)
+      if (input.forceRefresh) {
+        await quotaInFlight
+        throw new Error('Quota CLI timed out')
+      }
+      return quota
+    }
+  } })
+  const view = await mount(panel, { host })
+  try {
+    assert.ok(view.find({ type: 'Card', label: 'Antigravity Quota' }))
+    assert.ok(view.find({ type: 'Card', label: 'Session Performance' }))
+    assert.equal(view.find({ type: 'Spinner', label: 'Working…' }), null)
+    assert.deepEqual(requests, [{ forceRefresh: false }])
+    assert.ok(view.find({ text: 'Gemini Models · 5 hours' }))
+    assert.ok(view.find({ text: 'Claude & GPT · Weekly' }))
+    assert.equal(view.find({ type: 'Badge', text: '84% left' })?.props.tone, 'success')
+    assert.equal(view.find({ type: 'Badge', text: '20% left' })?.props.tone, 'warning')
+    assert.equal(view.find({ type: 'Badge', text: '19% left' })?.props.tone, 'danger')
+    assert.equal(view.find({ type: 'Progress', label: 'Gemini Models · 5 hours remaining' })?.props.value, 84)
+    assert.ok(view.find({ text: 'Not started' }))
+    assert.ok(view.findAll({ type: 'RelativeTime' }).some(el => el.props.at === quota.fetchedAt))
+    const refresh = view.press({ type: 'Button', text: 'Refresh' })
+    try {
+      await setImmediate()
+      assert.equal(view.find({ type: 'Button', text: 'Refreshing…' })?.disabled, true)
+      assert.ok(view.find({ type: 'Badge', text: '84% left' }))
+    } finally {
+      finishRefresh()
+      await refresh
+    }
+    assert.deepEqual(requests, [{ forceRefresh: false }, { forceRefresh: true }])
+    assert.ok(view.find({ text: 'Quota refresh failed · Quota CLI timed out' }))
+    assert.ok(view.find({ type: 'Badge', text: '84% left' }))
+    assert.equal(view.find({ type: 'Button', text: 'Refresh' })?.disabled, false)
+    assert.equal(view.find({ type: 'Spinner', label: 'Loading quota…' }), null)
+  } finally {
+    await dispose(view)
+  }
+})
+
+test('localizes performance and quota, including unavailable quota and unstarted windows', async () => {
+  const view = await mount(panel, {
+    host: mockHost({
+      settings: { locale: 'zh-CN' },
+      requests: {
+        'monitor.snapshot': snapshot,
+        'monitor.quota': input => input.forceRefresh ? quota : { ...noQuota, error: 'agy executable not found' }
+      }
+    })
+  })
+  try {
+    assert.ok(view.find({ type: 'Card', label: '会话性能' }))
+    assert.match(JSON.stringify(view.tree()), /首字延迟.*6\.9秒（平均 7\.1秒）/)
+    assert.ok(view.find({ type: 'Collapsible', label: '近期性能轮次' }))
+    assert.ok(view.find({ type: 'Card', label: 'Antigravity 额度用量' }))
+    assert.ok(view.find({ text: '暂无 Antigravity 额度数据。' }))
+    assert.ok(view.find({ text: '额度刷新失败 · agy executable not found' }))
+    await view.press({ type: 'Button', text: '刷新' })
+    assert.ok(view.find({ text: 'Gemini Models · 5小时' }))
+    assert.ok(view.find({ text: 'Claude & GPT · 每周' }))
+    assert.ok(view.find({ type: 'Badge', text: '84% 剩余' }))
+    assert.ok(view.find({ text: '未开始' }))
+    await view.post('monitor.updated', { ...snapshot, performance: emptyPerformance })
+    assert.ok(view.find({ text: '暂无本会话性能数据。' }))
   } finally {
     await dispose(view)
   }

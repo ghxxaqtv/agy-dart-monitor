@@ -10,12 +10,14 @@
 
 ## What It Does / 功能简介
 
-Bring `Antigravity-agy-dart`'s live monitoring sidecar natively into **Orca's right sidebar** and **bottom status bar** — with zero open TCP ports, zero child processes, and zero runtime npm dependencies.
+Bring `Antigravity-agy-dart`'s live monitoring into **Orca's right sidebar** and **bottom status bar**, both marked with the `gauge` icon. The monitor opens no listening ports and has zero runtime npm dependencies. Snapshot polling runs in-process.
 
-将 `Antigravity-agy-dart` 的实时监控能力原生接入 **Orca 右侧边栏**与**底部状态栏**（零端口监听、零额外子进程、零运行时 npm 依赖）：
+将 `Antigravity-agy-dart` 的实时监控接入 **Orca 右侧边栏**与**底部状态栏**，两处均使用 `gauge` 图标。监控不监听端口，无运行时 npm 依赖，快照轮询在进程内运行。
 
 - **Bottom Status Bar / 底部状态栏**：Real-time context %, KV-cache warmth & TTL (`CTX 47% · Warm 7m`), pause/stall/burn alerts, and multi-line hover summary. Click to refresh immediately.
 - **Overview / 概览**：Context window progress bar, model profile, KV-cache temperature & countdown, hit rate, tail reprocess tokens, token/noise savings breakdown, context composition, and recent cache turns table.
+- **Session Performance / 会话性能** — Reads local Antigravity conversation SQLite databases to show time to first token (TTFT), generation and end-to-end tokens/s, turn duration, output and thinking token totals, and the latest 15 measured turns. 从本地会话 SQLite 读取首字延迟、词元速率、轮次耗时及近期记录。
+- **Antigravity Quota / Antigravity 额度用量** — Shows five-hour and weekly balances and reset times. Opening the panel or pressing Refresh can run `agy -p /usage` in a separate process. The last successful result is cached for five minutes and remains visible if a refresh fails. 面板打开或手动刷新时按需查询额度，成功结果缓存五分钟。
 - **Sessions & Rescue / 会话与抢救**：Tracked sessions list, stall watchdog alerts (ack/clear), background safety-monitor burn alerts, and one-click Markdown **Handoff Brief** generation + Save As (`.md`).
 - **FTS5 Search / 全文检索**：Query `agy-dart`'s local SQLite FTS5 index and inspect indexed source chunks directly inside Orca.
 - **Controls & Doctor / 控制与诊断**：Live toggles for Protection Active/Paused, CLI Output Filter, Read Dedup, Read Cutoff presets (`host-45k` / `fast-32k` / `balanced-16k` / `strict-8k`), two-step confirmed Maintenance/Purge, and Doctor health report.
@@ -51,10 +53,10 @@ This plugin uses Orca's `trusted-worker` profile so its local Node worker can im
 | :--- | :--- |
 | `workspace:read` | Detect focused workspace path and refresh on workspace switches |
 | `agent:read` | Bind to the active Antigravity conversation and refresh on status changes |
-| `storage:own` | Plugin-private storage |
+| `storage:own` | Cache the last successful Antigravity quota response |
 | `settings:own` | Read `agyDartPluginPath`, `pollIntervalSec` (2–60s), and `locale` |
 
-No network requests or remote telemetry are made by this plugin — all monitoring data stays 100% local.
+The monitor reads session telemetry from local files. The `agy` CLI uses your Antigravity account to look up quota when requested.
 
 ---
 
