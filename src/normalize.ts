@@ -1,5 +1,6 @@
 
 import type { CacheWarmth, DoctorResponse, HandoffResponse, MonitorSnapshot, PerformanceSummary, SafetySeverity, Scope, SearchResponse, Session, SourceChunksResponse } from './protocol'
+import { computeCost } from './cost'
 
 export type Row = Record<string, unknown>
 
@@ -68,6 +69,7 @@ export const emptyPerformance: PerformanceSummary = {
   avgGenTokensPerSec: null, avgEffectiveTokensPerSec: null, avgTurnMs: null,
   totalOutputTokens: 0, totalThinkingTokens: 0, recentTurns: []
 }
+export const emptyCost = computeCost({}, 'conversation', emptyPerformance)
 
 function snapshotText(value: unknown, max = 128): string {
   const clean = text(value, max)
@@ -142,6 +144,7 @@ export function normalizeSnapshot({
       tailReprocessTokens: num(row(diag.ttlKeepalive).tailReprocessTokens) || num(row(watchdog.ttlKeepalive).tailReprocessTokens)
     },
     performance: { ...performance, recentTurns: performance.recentTurns.slice(-recentPerformanceLimit) },
+    cost: computeCost(diag, scope, performance),
     savings: {
       bytes: saved,
       tokens: stats.tokensKeptOut === undefined ? Math.round(saved / 4) : num(stats.tokensKeptOut),

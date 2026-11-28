@@ -3,9 +3,13 @@ import { mock } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import { bindRoutes } from './agy-dart-bridge'
+import { fallbackExchangeRate, FX_TTL_MS } from './exchange-rate'
 import { emptyPerformance, normalizeHandoff, normalizeSearch, normalizeSnapshot, type Row } from './normalize'
-import type { AntigravityQuota, PerformanceSummary, PerformanceTurn } from './protocol'
+import type { AntigravityQuota, ExchangeRate, PerformanceSummary, PerformanceTurn } from './protocol'
 import * as main from './worker'
+
+const offlineFx = () => fallbackExchangeRate('FX test stub')
+main.setExchangeRateReaderForTesting(offlineFx)
 
 const id = 'agy-session-1'
 const cooldown = 360_000
@@ -350,5 +354,100 @@ test('returns quota reader errors with no cache and tolerates storage failures',
   } finally {
     await worker.deactivate()
     main.setQuotaReaderForTesting()
+  }
+})
+
+test('adds estimated cost to the status tooltip in each currency while preserving the label', () => {
+  const state = normalizeSnapshot({ pluginPath: '', scope: 'conversation', requestedConversationId: '', conversationId: id,
+    diag: { estimatedInputCostUsd: .42, estimatedSavedUsd: .2 } })
+  const now = Date.now()
+  const baseline = main.statusFor(state, now)
+  assert.match(baseline.tooltip, /Est\. cost: ~\$0\.42 · ¥3\.02 \(saved \$0\.20 · ¥1\.44\)/)
+  for (const [currency, line] of [
+    ['USD', 'Est. cost: ~$0.42 (saved $0.20)'], ['CNY', 'Est. cost: ~¥3.36 (saved ¥1.60)'],
+    ['both', 'Est. cost: ~$0.42 · ¥3.36 (saved $0.20 · ¥1.60)']
+  ] as const) {
+    const status = main.statusFor(state, now, { currency, usdToCny: 8 })
+    assert.equal(status.text, baseline.text)
+    assert.ok(status.tooltip.split('\n').includes(line))
+  }
+})
+
+test('refreshes FX in the background, shares requests and updates the tooltip when the rate arrives', async () => {
+  let executions = 0
+  let resolve!: (fx: ExchangeRate) => void
+  const pending = new Promise<ExchangeRate>(done => { resolve = done })
+  const sample = { usdToCny: 8, fetchedAt: Date.now(), source: 'live' } as const
+  const refreshed = { ...sample, usdToCny: 9 }
+  main.setExchangeRateReaderForTesting(() => ++executions === 1 ? pending : refreshed)
+  main.setBridgeFactoryForTesting(async () => ({
+    version: '1.9.4', close() {}, listSources: async () => [],
+    request: async route => route === 'cache-diag' ? { estimatedInputCostUsd: .42 } : {}
+  }))
+  const host = mockHost({ settings: { currency: 'both' } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const snapshot = await worker.request('monitor.snapshot', {})
+    assert.equal(snapshot.cost.totalUsd, .42)
+    assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /Est\. cost: ~\$0\.42 · ¥3\.02/)
+    const first = worker.request('monitor.exchangeRate', {})
+    const concurrent = worker.request('monitor.exchangeRate', { forceRefresh: true })
+    await setImmediate()
+    assert.equal(executions, 1)
+    resolve(sample)
+    assert.deepEqual(await Promise.all([first, concurrent]), [sample, sample])
+    await setImmediate()
+    assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /Est\. cost: ~\$0\.42 · ¥3\.36/)
+    assert.deepEqual(host.data().storage['fx.usdCny'], sample)
+    assert.deepEqual(await worker.request('monitor.exchangeRate', {}), sample)
+    assert.equal(executions, 1)
+    await worker.deactivate()
+
+    const restarted = await mountWorker(main, { host })
+    try {
+      assert.deepEqual(await restarted.request('monitor.exchangeRate', {}), sample)
+      assert.equal(executions, 1)
+      assert.deepEqual(await restarted.request('monitor.exchangeRate', { forceRefresh: true }), refreshed)
+      assert.equal(executions, 2)
+      assert.deepEqual(host.data().storage['fx.usdCny'], refreshed)
+      assert.deepEqual(restarted.refusals, [])
+    } finally {
+      await restarted.deactivate()
+    }
+  } finally {
+    resolve(sample)
+    await worker.deactivate()
+    main.setExchangeRateReaderForTesting(offlineFx)
+    main.setBridgeFactoryForTesting()
+  }
+})
+
+test('falls back to expired stored FX or the default and skips live FX in USD mode', async () => {
+  const stale = { usdToCny: 6, fetchedAt: Date.now() - FX_TTL_MS - 1, source: 'live' } as const
+  let executions = 0
+  main.setExchangeRateReaderForTesting(() => {
+    executions++
+    throw new Error('Rate lookup failed')
+  })
+  try {
+    for (const currency of ['USD', 'CNY', 'both'] as const) {
+      executions = 0
+      const host = mockHost({ settings: { currency, agyDartPluginPath: '__nonexistent_agy_dart_path__' },
+        storage: currency === 'both' ? {} : { 'fx.usdCny': stale } })
+      const worker = await mountWorker(main, { host })
+      try {
+        await worker.request('monitor.snapshot', {})
+        const fx = await worker.request('monitor.exchangeRate', { forceRefresh: true })
+        assert.deepEqual(fx, currency === 'USD' ? stale :
+          currency === 'CNY' ? { ...stale, error: 'Rate lookup failed' } : fallbackExchangeRate('Rate lookup failed'))
+        assert.equal(executions === 0, currency === 'USD')
+        assert.deepEqual(host.data().storage['fx.usdCny'], currency === 'both' ? undefined : stale)
+        assert.deepEqual(worker.refusals, [])
+      } finally {
+        await worker.deactivate()
+      }
+    }
+  } finally {
+    main.setExchangeRateReaderForTesting(offlineFx)
   }
 })

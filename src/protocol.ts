@@ -5,6 +5,18 @@ export type SnapshotRequest = { scope?: Scope; conversationId?: string; forceRef
 export type CacheWarmth = 'warm' | 'expiring' | 'cold'
 export type SafetySeverity = 'none' | 'medium' | 'high' | 'critical'
 export type Toggle = 'active' | 'cliFilter' | 'readDedup'
+export type CurrencyMode = 'both' | 'USD' | 'CNY'
+export type ExchangeRate = { usdToCny: number; fetchedAt: number; source: 'live' | 'fallback'; error?: string }
+export type CostSummary = {
+  available: boolean
+  uncachedInputTokens: number; cacheReadTokens: number; cacheWriteTokens: number
+  outputTokens: number; thinkingTokens: number
+  uncachedInputUsd: number; cacheReadUsd: number; cacheWriteUsd: number
+  inputTotalUsd: number; outputUsd: number; totalUsd: number
+  savedUsd: number; savedPct: number; wastedUsd: number
+  inputPer1M: number; outputPer1M: number
+  pricingBasis: 'model' | 'estimated' | 'fallback'
+}
 
 export type Session = {
   id: string
@@ -64,6 +76,7 @@ export type MonitorSnapshot = {
   context: { tokens: number; windowTokens: number; percent: number; model: string }
   cache: { warmth: CacheWarmth; estimatedExpireTs: number; hitRatePct: number; tailReprocessTokens: number }
   performance: PerformanceSummary
+  cost: CostSummary
   savings: {
     bytes: number; tokens: number; percent: number
     cliFilterBytes: number; readDedupBytes: number; fastToolsBytes: number
@@ -121,6 +134,7 @@ declare module 'orca' {
   interface PluginRequests {
     'monitor.snapshot': { input: SnapshotRequest; output: MonitorSnapshot }
     'monitor.quota': { input: { forceRefresh?: boolean }; output: AntigravityQuota }
+    'monitor.exchangeRate': { input: { forceRefresh?: boolean }; output: ExchangeRate }
     'monitor.toggle': { input: Target & { target: Toggle; enabled?: boolean }; output: MonitorSnapshot }
     'monitor.setCutoff': { input: Target & { cutoffBytes: number }; output: MonitorSnapshot }
     'monitor.search': { input: Target & { query: string; sourceId?: string }; output: SearchResponse }

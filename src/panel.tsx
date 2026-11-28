@@ -4,8 +4,10 @@ import {
   Input, KeyValue, List, ListItem, Progress, RelativeTime, Row, Select, Spinner, Stack, Switch,
   Tab, Table, Tabs, Text, env, files, plugin, read, set, settings, type PanelContext, type Tone
 } from 'orca'
+import { currencyMode, formatMoney } from './cost'
+import { DEFAULT_USD_TO_CNY } from './exchange-rate'
 import type {
-  AntigravityQuota, CacheWarmth, DoctorResponse, HandoffResponse, MonitorSnapshot, Scope, SearchResponse,
+  AntigravityQuota, CacheWarmth, CostSummary, CurrencyMode, DoctorResponse, ExchangeRate, HandoffResponse, MonitorSnapshot, Scope, SearchResponse,
   SourceChunksResponse, Toggle
 } from './protocol'
 
@@ -15,6 +17,8 @@ const selected = atom('')
 const automaticOption = '@auto'
 const tab = atom('overview')
 const locale = atom('auto')
+const currency = atom<CurrencyMode>('both')
+const exchangeRate = atom<ExchangeRate | null>(null)
 const busy = atom('')
 const quota = atom<AntigravityQuota | null>(null)
 const quotaBusy = atom(false)
@@ -120,11 +124,24 @@ export function setup(ctx: PanelContext): void {
     const next = await settings.get('locale').catch(() => 'auto')
     if (!ctx.signal.aborted) set(locale, next === 'zh-CN' || next === 'en' ? next : 'auto')
   }
+  let currencyRead = 0
+  const updateCurrency = async () => {
+    const request = ++currencyRead
+    const mode = currencyMode(await settings.get('currency').catch(() => undefined))
+    if (ctx.signal.aborted || request !== currencyRead) return
+    set(currency, mode)
+    if (mode === 'USD') return
+    const fx = await plugin.request('monitor.exchangeRate', { forceRefresh: false }, { signal: ctx.signal, timeoutMs: 15_000 })
+      .catch(() => null)
+    if (!ctx.signal.aborted && request === currencyRead && fx) set(exchangeRate, fx)
+  }
   ctx.subscriptions.push(plugin.on('monitor.updated', updateSnapshot))
   ctx.subscriptions.push(settings.onDidChange(change => {
     if (change.key === 'locale') void updateLocale()
+    if (change.key === 'currency') void updateCurrency()
   }))
   void updateLocale()
+  void updateCurrency()
   void run('refresh', async () => {
     const next = await plugin.request('monitor.snapshot', target(), { signal: ctx.signal })
     if (!ctx.signal.aborted) updateSnapshot(next)
@@ -298,6 +315,45 @@ function QuotaCard() {
   )
 }
 
+function EstimatedCost({ cost }: { cost: CostSummary }) {
+  const mode = read(currency)
+  const fx = read(exchangeRate)
+  const usdToCny = fx?.usdToCny ?? DEFAULT_USD_TO_CNY
+  const money = (usd: number) => formatMoney(usd, mode, usdToCny)
+  const usage = (usd: number, tokens: number) => money(usd) + ' · ' + count(tokens)
+  const total = cost.available ? '~' + money(cost.totalUsd) : '—'
+  const thinking = cost.thinkingTokens > 0
+    ? l(' (' + count(cost.thinkingTokens) + ' thinking)', '（含推理 ' + count(cost.thinkingTokens) + '）') : ''
+  const basis = cost.pricingBasis === 'estimated' ? l(' (blended estimate)', '（混合估算）')
+    : cost.pricingBasis === 'fallback' ? l(' (default pricing)', '（默认定价）') : ''
+  const price = (usd: number) => '$' + usd.toLocaleString(language(), { maximumFractionDigits: 2 })
+  return (
+    <Collapsible title={l('Estimated Cost', '费用估算')} description={total} defaultOpen={false}>
+      {cost.available ? <Stack gap="xs">
+        <KeyValue items={[
+          { label: l('Total estimated cost', '总估算费用'), value: total },
+          { label: l('Uncached input', '未缓存输入'), value: usage(cost.uncachedInputUsd, cost.uncachedInputTokens) },
+          { label: l('Cache read', '缓存读取'), value: usage(cost.cacheReadUsd, cost.cacheReadTokens) },
+          ...(cost.cacheWriteTokens > 0 || cost.cacheWriteUsd > 0
+            ? [{ label: l('Cache write', '缓存写入'), value: usage(cost.cacheWriteUsd, cost.cacheWriteTokens) }] : []),
+          { label: l('Output / Thinking', '输出 / 推理'), value: usage(cost.outputUsd, cost.outputTokens) + thinking },
+          { label: l('Saved by cache', '缓存节省'), value: money(cost.savedUsd) + ' · ' + pct(cost.savedPct),
+            tone: cost.savedUsd > 0 ? 'success' : 'neutral' },
+          ...(cost.wastedUsd > 0
+            ? [{ label: l('Cache bust waste', '缓存失效浪费'), value: money(cost.wastedUsd), tone: 'warning' as const }] : [])
+        ]} />
+        <Text size="xs" muted>
+          {l('Reference API pricing', '参考 API 定价') + ' · ' + price(cost.inputPer1M) + ' / ' +
+            price(cost.outputPer1M) + l(' per 1M', ' / 百万词元') + basis}
+        </Text>
+        {mode !== 'USD' && <Text size="xs" muted>{'1 USD = ' + usdToCny + ' CNY · '}
+          {fx?.fetchedAt ? <RelativeTime at={fx.fetchedAt} /> : l('Fallback rate', '备用汇率')}
+        </Text>}
+      </Stack> : <Text muted>{l('No token usage recorded yet.', '暂无词元用量记录。')}</Text>}
+    </Collapsible>
+  )
+}
+
 function Overview({ data }: { data: MonitorSnapshot }) {
   const { context, cache, performance, savings } = data
   const latest = performance.latest
@@ -360,6 +416,7 @@ function Overview({ data }: { data: MonitorSnapshot }) {
           ]} />
         </Stack>
       </Card>
+      <EstimatedCost cost={data.cost} />
       <Card title={l('Session Performance', '会话性能')}>
         {performance.available && latest ? <KeyValue items={[
           { label: l('TTFT', '首字延迟'), value: withAverage(duration(latest.ttftMs), duration(performance.avgTtftMs)) },

@@ -3,13 +3,17 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { openBridge, pluginRoot, scopeOf, sidecarTarget, workspaceConversation, type Bridge, type BridgeFactory } from './agy-dart-bridge'
 import { readQuota, storedQuota, unavailableQuota } from './antigravity-quota'
 import { readPerformance } from './antigravity-telemetry'
+import { currencyMode, formatMoney } from './cost'
+import { DEFAULT_USD_TO_CNY, fallbackExchangeRate, FX_TTL_MS, readExchangeRate, storedExchangeRate } from './exchange-rate'
 import { conversation, emptyPerformance, errorText, normalizeChunks, normalizeDoctor, normalizeHandoff, normalizeSearch, normalizeSnapshot, num, row, type Row } from './normalize'
-import type { AntigravityQuota, MonitorSnapshot, PerformanceSummary, SnapshotRequest, Target, Toggle } from './protocol'
+import type { AntigravityQuota, CurrencyMode, ExchangeRate, MonitorSnapshot, PerformanceSummary, SnapshotRequest, Target, Toggle } from './protocol'
 
 const STATUS_ITEM = 'agy-dart-status'
 const REFRESH_COMMAND = 'agy-dart.refresh'
 const quotaStorageKey = 'antigravity.quota'
 const quotaTtlMs = 300_000
+const fxStorageKey = 'fx.usdCny'
+const fxRetryMs = 15 * 60 * 1000
 const toggleRoutes: Record<Toggle, string> = { active: 'toggle-active', cliFilter: 'cli-filter', readDedup: 'read-dedup' }
 
 type Focus = { cwd: string; conversationId: string }
@@ -20,6 +24,7 @@ type Cached = { snapshot: MonitorSnapshot; signature: string; readAt: number }
 let bridgeFactory: BridgeFactory = openBridge
 let performanceReader: (id: string) => PerformanceSummary | Promise<PerformanceSummary> = readPerformance
 let quotaReader: () => AntigravityQuota | Promise<AntigravityQuota> = readQuota
+let exchangeRateReader: () => ExchangeRate | Promise<ExchangeRate> = readExchangeRate
 let stopWorker: (() => Promise<void>) | undefined
 
 export function setBridgeFactoryForTesting(factory: BridgeFactory = openBridge): void {
@@ -34,8 +39,14 @@ export function setQuotaReaderForTesting(reader: typeof quotaReader = readQuota)
   quotaReader = reader
 }
 
-export function statusFor(snapshot: MonitorSnapshot, now = Date.now()): Status {
-  const { installed, error, safety, context, cache, savings, protection, sessions } = snapshot
+export function setExchangeRateReaderForTesting(reader: typeof exchangeRateReader = readExchangeRate): void {
+  exchangeRateReader = reader
+}
+
+export function statusFor(snapshot: MonitorSnapshot, now = Date.now(),
+  { currency = 'both', usdToCny = DEFAULT_USD_TO_CNY }: { currency?: CurrencyMode; usdToCny?: number } = {}
+): Status {
+  const { installed, error, safety, context, cache, savings, protection, sessions, cost } = snapshot
   const ttlSec = Math.ceil((cache.estimatedExpireTs - now) / 1000)
   const burn = safety.severity === 'critical' || safety.severity === 'high'
   const stalled = sessions.some(s => s.stall === 'stalled' || s.stall === 'spinning')
@@ -61,13 +72,16 @@ export function statusFor(snapshot: MonitorSnapshot, now = Date.now()): Status {
   }
 
   const count = (n: number) => n.toLocaleString('en-US')
+  const money = (n: number) => formatMoney(n, currency, usdToCny)
   const tooltip = [
     label,
     ...(!installed || error ? [error || snapshot.pluginPath] : [
       'Context: ' + count(context.tokens) + ' / ' + count(context.windowTokens) + ' tokens',
       'KV cache: ' + cacheText + ' · ' + cache.hitRatePct.toFixed(1) + '% hit rate',
       'Saved: ' + count(savings.tokens) + ' tokens · ' + savings.percent.toFixed(1) + '%',
-      'Safety: ' + (safety.severity === 'none' ? safety.status || 'No active alert' : safety.severity)
+      'Safety: ' + (safety.severity === 'none' ? safety.status || 'No active alert' : safety.severity),
+      ...(cost.available ? ['Est. cost: ~' + money(cost.totalUsd) +
+        (cost.savedUsd > 0 ? ' (saved ' + money(cost.savedUsd) + ')' : '')] : [])
     ]),
     'Click to refresh'
   ].join('\n')
@@ -105,6 +119,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   let cachedQuota: AntigravityQuota | undefined
   let quotaHydration: Promise<void> | undefined
   let quotaFlight: Promise<AntigravityQuota> | undefined
+  let currency: CurrencyMode = 'both'
+  let cachedFx: ExchangeRate | undefined
+  let fxHydration: Promise<void> | undefined
+  let fxFlight: Promise<ExchangeRate> | undefined
+  let fxAttemptedAt = -Infinity
 
   async function loadStoredQuota(): Promise<void> {
     try { cachedQuota = storedQuota(await orca.storage.get(quotaStorageKey)) }
@@ -135,6 +154,53 @@ export default function activate(orca: OrcaWorkerApi): void {
     return next
   }
 
+  async function updateStatus(state = cache.get(defaultKey)?.snapshot): Promise<void> {
+    if (!state || stopped) return
+    const status = statusFor(state, Date.now(), { currency, usdToCny: cachedFx?.usdToCny })
+    const signature = JSON.stringify(status)
+    if (signature === lastStatus) return
+    try {
+      await orca.host.call('statusBar.update', status, { signal: AbortSignal.timeout(1500) })
+      lastStatus = signature
+    } catch { /* Orca can be disconnected or headless. */ }
+  }
+
+  async function loadStoredFx(): Promise<void> {
+    try { cachedFx = storedExchangeRate(await orca.storage.get(fxStorageKey)) }
+    catch { /* FX still works without storage. */ }
+    if (cachedFx) void enqueue(() => updateStatus()).catch(() => undefined)
+  }
+
+  async function refreshFx(): Promise<ExchangeRate> {
+    fxAttemptedAt = Date.now()
+    let result: ExchangeRate
+    try { result = await exchangeRateReader() }
+    catch (error) { result = fallbackExchangeRate(errorText(error)) }
+    if (result.source === 'live') {
+      cachedFx = result
+      if (!stopped) {
+        void enqueue(() => updateStatus()).catch(() => undefined)
+        try { await orca.storage.set(fxStorageKey, result) }
+        catch { /* Keep the in-memory result if persistence is unavailable. */ }
+      }
+      return result
+    }
+    return cachedFx ? { ...cachedFx, error: result.error || 'Could not refresh exchange rate' } : result
+  }
+
+  async function exchangeRate(force = false, background = false): Promise<ExchangeRate> {
+    if (background && (currency === 'USD' || fxFlight || Date.now() - fxAttemptedAt < fxRetryMs ||
+      (cachedFx && Date.now() - cachedFx.fetchedAt < FX_TTL_MS))) return cachedFx ?? fallbackExchangeRate()
+    await (fxHydration ??= loadStoredFx())
+    const mode = currencyMode(await orca.settings.get('currency').catch(() => currency))
+    if (stopped || mode === 'USD') return cachedFx ?? fallbackExchangeRate()
+    if (fxFlight) return fxFlight
+    if (!force && cachedFx && Date.now() - cachedFx.fetchedAt < FX_TTL_MS) return cachedFx
+    if (background && Date.now() - fxAttemptedAt < fxRetryMs) return cachedFx ?? fallbackExchangeRate()
+    fxFlight = refreshFx().finally(() => { fxFlight = undefined })
+    return fxFlight
+  }
+
   async function readFocus(): Promise<Focus> {
     const workspace = await orca.host.call('workspace.readContext', undefined, { signal: AbortSignal.timeout(1500) })
       .catch(() => null)
@@ -158,6 +224,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function configure(): Promise<void> {
     const settings = await orca.settings.get().catch(() => null)
+    if (settings) currency = currencyMode(settings.currency)
     const updatedPath = pluginRoot(settings?.agyDartPluginPath)
     const sec = typeof settings?.pollIntervalSec === 'number' && Number.isFinite(settings.pollIntervalSec)
       ? Math.max(2, Math.min(60, settings.pollIntervalSec)) : 5
@@ -221,16 +288,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       cache.set(key, { snapshot: next, signature, readAt: Date.now() })
     }
     if (force || signature !== prior?.signature) orca.panels.post('monitor.updated', next)
-    if (key === defaultKey) {
-      const status = statusFor(next)
-      const statusSignature = JSON.stringify(status)
-      if (statusSignature !== lastStatus) {
-        try {
-          await orca.host.call('statusBar.update', status, { signal: AbortSignal.timeout(1500) })
-          lastStatus = statusSignature
-        } catch { /* Orca can be disconnected or headless. */ }
-      }
-    }
+    if (key === defaultKey) await updateStatus(next)
     return next
   }
 
@@ -261,6 +319,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     clearTimeout(timer)
     void enqueue(async () => {
       if (reconfigure) await configure()
+      void exchangeRate(false, true)
       await refreshAll()
     }).catch(error => {
       if (!stopped) orca.log('agy-dart refresh: ' + errorText(error))
@@ -314,7 +373,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     orca.events.on('workspace.changed', onContextChange),
     orca.events.on('agent.status.changed', onContextChange),
     orca.settings.onDidChange(change => {
-      if (change.key === 'pollIntervalSec' || change.key === 'agyDartPluginPath') kick(true)
+      if (change.key === 'pollIntervalSec' || change.key === 'agyDartPluginPath' || change.key === 'currency') kick(true)
     }),
     orca.panels.handle('monitor.snapshot', (input: SnapshotRequest, ctx) => enqueue(async () => {
       const target = requestedTarget(input)
@@ -328,6 +387,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       quotaFlight = refreshQuota().finally(() => { quotaFlight = undefined })
       return quotaFlight
     }),
+    orca.panels.handle('monitor.exchangeRate', input => exchangeRate(input?.forceRefresh === true)),
     orca.panels.handle('monitor.toggle', (input, ctx) => enqueue(async () => {
       if (!Object.hasOwn(toggleRoutes, input.target) || (input.enabled !== undefined && typeof input.enabled !== 'boolean')) {
         throw new Error('Invalid protection setting')

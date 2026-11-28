@@ -16,6 +16,7 @@ Bring `Antigravity-agy-dart`'s live monitoring into **Orca's right sidebar** and
 
 - **Bottom Status Bar / 底部状态栏**：Real-time context %, KV-cache warmth & TTL (`CTX 47% · Warm 7m`), pause/stall/burn alerts, and multi-line hover summary. Click to refresh immediately.
 - **Overview / 概览**：Context window progress bar, model profile, KV-cache temperature & countdown, hit rate, tail reprocess tokens, token/noise savings breakdown, context composition, and recent cache turns table.
+- **Estimated Cost / 费用估算** — Expand the Overview section to see API-equivalent estimates for input, cache reads and writes, output (including thinking), and cache savings and waste for Conversation, App, and Global scopes. The status bar tooltip shows the estimated total and any savings. 展开概览中的「费用估算」可查看各范围的费用明细，状态栏提示显示总估算费用及节省金额。
 - **Session Performance / 会话性能** — Reads local Antigravity conversation SQLite databases to show time to first token (TTFT), generation and end-to-end `tok/s`, turn duration, output and thinking token totals, and merges per-turn TTFT/speed/duration into Recent Cache Turns. 从本地会话 SQLite 读取首字延迟、英文单位词元速率与轮次耗时，并合并展示在「近期缓存轮次」中。
 - **Antigravity Quota / Antigravity 额度用量** — Shows five-hour and weekly balances and reset times. Opening the panel or pressing Refresh can run `agy -p /usage` in a separate process. The last successful result is cached for five minutes and remains visible if a refresh fails. 面板打开或手动刷新时按需查询额度，成功结果缓存五分钟。
 - **Sessions & Rescue / 会话与抢救**：Tracked sessions list, stall watchdog alerts (ack/clear), background safety-monitor burn alerts, and one-click Markdown **Handoff Brief** generation + Save As (`.md`).
@@ -53,10 +54,12 @@ This plugin uses Orca's `trusted-worker` profile so its local Node worker can im
 | :--- | :--- |
 | `workspace:read` | Detect focused workspace path and refresh on workspace switches |
 | `agent:read` | Bind to the active Antigravity conversation and refresh on status changes |
-| `storage:own` | Cache the last successful Antigravity quota response |
-| `settings:own` | Read `agyDartPluginPath`, `pollIntervalSec` (2–60s), and `locale` |
+| `storage:own` | Cache the last successful Antigravity quota and USD-to-CNY rate |
+| `settings:own` | Read `agyDartPluginPath`, `pollIntervalSec` (2–60s), `locale`, and `currency` |
 
 The monitor reads session telemetry from local files. The `agy` CLI uses your Antigravity account to look up quota when requested.
+
+The `currency` setting accepts `both` (default), `USD`, or `CNY`. When CNY is displayed, the worker uses a keyless public USD-to-CNY lookup cached for 24 hours. It sends no local or session data and uses the last stored rate or 7.2 if the lookup fails. 仅在显示人民币时查询公开汇率，无需密钥，不发送本地或会话数据，汇率缓存 24 小时。
 
 ---
 

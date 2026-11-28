@@ -69,6 +69,14 @@
         "title": "Refresh interval (seconds)"
       },
       {
+        "key": "currency",
+        "type": "string",
+        "default": "both",
+        "title": "Cost display currency",
+        "enum": ["both", "USD", "CNY"],
+        "enumLabels": ["USD + CNY ($ · ¥)", "USD ($)", "CNY (¥)"]
+      },
+      {
         "key": "locale",
         "type": "string",
         "default": "auto",
