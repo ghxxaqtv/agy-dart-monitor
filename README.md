@@ -16,7 +16,7 @@ Bring `Antigravity-agy-dart`'s live monitoring into **Orca's right sidebar** and
 
 - **Bottom Status Bar / 底部状态栏**：Real-time context %, KV-cache warmth & TTL (`CTX 47% · Warm 7m`), pause/stall/burn alerts, and multi-line hover summary. Click to refresh immediately.
 - **Overview / 概览**：Context window progress bar, model profile, KV-cache temperature & countdown, hit rate, tail reprocess tokens, token/noise savings breakdown, context composition, and recent cache turns table.
-- **Session Performance / 会话性能** — Reads local Antigravity conversation SQLite databases to show time to first token (TTFT), generation and end-to-end tokens/s, turn duration, output and thinking token totals, and the latest 15 measured turns. 从本地会话 SQLite 读取首字延迟、词元速率、轮次耗时及近期记录。
+- **Session Performance / 会话性能** — Reads local Antigravity conversation SQLite databases to show time to first token (TTFT), generation and end-to-end `tok/s`, turn duration, output and thinking token totals, and merges per-turn TTFT/speed/duration into Recent Cache Turns. 从本地会话 SQLite 读取首字延迟、英文单位词元速率与轮次耗时，并合并展示在「近期缓存轮次」中。
 - **Antigravity Quota / Antigravity 额度用量** — Shows five-hour and weekly balances and reset times. Opening the panel or pressing Refresh can run `agy -p /usage` in a separate process. The last successful result is cached for five minutes and remains visible if a refresh fails. 面板打开或手动刷新时按需查询额度，成功结果缓存五分钟。
 - **Sessions & Rescue / 会话与抢救**：Tracked sessions list, stall watchdog alerts (ack/clear), background safety-monitor burn alerts, and one-click Markdown **Handoff Brief** generation + Save As (`.md`).
 - **FTS5 Search / 全文检索**：Query `agy-dart`'s local SQLite FTS5 index and inspect indexed source chunks directly inside Orca.

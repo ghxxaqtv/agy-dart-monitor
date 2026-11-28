@@ -37,8 +37,8 @@ const l = (en: string, zh: string) => language() === 'zh-CN' ? zh : en
 const count = (n: number) => n.toLocaleString(language())
 const pct = (n: number) => n.toLocaleString(language(), { maximumFractionDigits: 1 }) + '%'
 const decimal = (n: number) => n.toLocaleString(language(), { minimumFractionDigits: 1, maximumFractionDigits: 1 })
-const duration = (ms: number | null) => ms === null ? '—' : decimal(ms / 1000) + l('s', '秒')
-const rate = (tokensPerSec: number | null) => tokensPerSec === null ? '—' : decimal(tokensPerSec) + l(' tok/s', ' 词元/秒')
+const duration = (ms: number | null) => ms === null ? '—' : decimal(ms / 1000) + 's'
+const rate = (tokensPerSec: number | null) => tokensPerSec === null ? '—' : decimal(tokensPerSec) + ' tok/s'
 const withAverage = (latest: string, avg: string) => latest + (avg === '—' ? '' : l(' (avg ', '（平均 ') + avg + l(')', '）'))
 const bytes = (n: number) => n >= 1024 ** 2
   ? (n / 1024 ** 2).toLocaleString(language(), { maximumFractionDigits: 1 }) + ' MiB'
@@ -307,6 +307,35 @@ function Overview({ data }: { data: MonitorSnapshot }) {
     fileReads: l('File reads', '文件读取'), toolResults: l('Tool output', '工具输出'),
     media: l('Media', '媒体'), subagents: l('Subagent traffic', '子代理流量')
   }
+  const perfByStep = new Map(performance.recentTurns.map(turn => [turn.stepIndex, turn]))
+  const turnRows = data.recentTurns.length > 0
+    ? data.recentTurns.map((turn, index) => {
+        const perf = turn.stepIndex === undefined ? undefined : perfByStep.get(turn.stepIndex)
+        return {
+          key: String(index),
+          cells: {
+            turn: turn.turn,
+            hit: pct(turn.hitRatePct) + (turn.bust ? ' !' : ''),
+            tokens: count(turn.tokens),
+            ttft: duration(perf?.ttftMs ?? null),
+            speed: rate(perf?.genTokensPerSec ?? null),
+            total: duration(perf?.totalMs ?? null),
+            tool: turn.tool
+          }
+        }
+      })
+    : performance.recentTurns.map(perf => ({
+        key: 'step-' + perf.stepIndex,
+        cells: {
+          turn: '#' + perf.stepIndex,
+          hit: '—',
+          tokens: '—',
+          ttft: duration(perf.ttftMs),
+          speed: rate(perf.genTokensPerSec),
+          total: duration(perf.totalMs),
+          tool: ''
+        }
+      }))
   return (
     <Stack gap="sm">
       <Card title={l('Context Window & KV Cache', '上下文窗口与 KV 缓存')}>
@@ -358,32 +387,18 @@ function Overview({ data }: { data: MonitorSnapshot }) {
           label: labels[c.kind] || c.kind, value: count(c.tokens) + ' · ' + pct(c.percent)
         }))} /> : <Text muted>{l('No composition data yet.', '暂无组成数据。')}</Text>}
       </Collapsible>
-      <Collapsible title={l('Recent Performance Turns', '近期性能轮次')} description={count(performance.turns)}>
-        <Table maxHeight="sm" label={l('Recent Performance Turns', '近期性能轮次')} emptyText={l('No measured turns.', '暂无已测量轮次。')}
-          columns={[
-            { key: 'step', label: l('Step', '步骤'), width: 'xs' },
-            { key: 'ttft', label: l('TTFT', '首字延迟'), width: 'xs' },
-            { key: 'speed', label: l('Speed', '生成速度'), width: 'auto' },
-            { key: 'total', label: l('Total', '总耗时'), width: 'xs' },
-            { key: 'output', label: l('Output', '输出'), width: 'xs' }
-          ]}
-          rows={performance.recentTurns.map(turn => ({ key: String(turn.stepIndex), cells: {
-            step: turn.stepIndex, ttft: duration(turn.ttftMs), speed: rate(turn.genTokensPerSec),
-            total: duration(turn.totalMs), output: count(turn.outputTokens)
-          } }))} />
-      </Collapsible>
-      <Collapsible title={l('Recent Cache Turns', '近期缓存轮次')} description={count(data.recentTurns.length)}>
+      <Collapsible title={l('Recent Cache Turns', '近期缓存轮次')} description={count(turnRows.length)}>
         <Table maxHeight="sm" label={l('Recent Cache Turns', '近期缓存轮次')} emptyText={l('No turns recorded.', '暂无轮次记录。')}
           columns={[
             { key: 'turn', label: l('Turn', '轮次'), width: 'xs' },
             { key: 'hit', label: l('Hit', '命中率'), width: 'xs' },
             { key: 'tokens', label: l('Context', '上下文'), width: 'auto' },
-            { key: 'tool', label: l('Tool', '工具'), hideBelow: 'sm' }
+            { key: 'ttft', label: l('TTFT', '首字'), width: 'xs' },
+            { key: 'speed', label: l('Speed', '速度'), width: 'sm' },
+            { key: 'total', label: l('Total', '耗时'), width: 'xs', hideBelow: 'sm' },
+            { key: 'tool', label: l('Tool', '工具'), hideBelow: 'md' }
           ]}
-          rows={data.recentTurns.map((turn, index) => ({ key: String(index), cells: {
-            turn: turn.turn, hit: pct(turn.hitRatePct) + (turn.bust ? ' !' : ''),
-            tokens: count(turn.tokens), tool: turn.tool
-          } }))} />
+          rows={turnRows} />
       </Collapsible>
     </Stack>
   )

@@ -32,7 +32,7 @@ const snapshot: MonitorSnapshot = {
   },
   savings: { bytes: 8192, tokens: 2048, percent: 24, cliFilterBytes: 2048, readDedupBytes: 2000, fastToolsBytes: 1024, interceptions: 4, sources: 1, chunks: 2 },
   composition: [{ kind: 'fileReads', tokens: 1024, percent: 40 }],
-  recentTurns: [{ turn: 3, tokens: 120_000, hitRatePct: 80, tool: 'read_file', bust: false }],
+  recentTurns: [{ turn: 3, stepIndex: 37, tokens: 120_000, hitRatePct: 80, tool: 'read_file', bust: false }],
   sessions: [
     { id: 'live-123', title: 'Main session', workspace: 'Dev', phase: 'IDLE', contextPct: 12, cache: 'warm', stall: 'none' },
     { id: 'other-123', title: 'Other session', workspace: 'Dev', phase: 'LLM', contextPct: 40, cache: 'expiring', stall: 'none' }
@@ -194,7 +194,7 @@ test('renders a localized installation empty state', async () => {
   }
 })
 
-test('shows session measurements, expands recent performance turns, and handles empty performance', async () => {
+test('shows session measurements, merges performance into recent cache turns, and handles empty performance', async () => {
   const view = await mount(panel, { host: mockHost({ requests: { 'monitor.snapshot': snapshot, 'monitor.quota': noQuota } }) })
   try {
     assert.ok(view.find({ type: 'Card', label: 'Session Performance' }))
@@ -204,16 +204,23 @@ test('shows session measurements, expands recent performance turns, and handles 
     assert.match(overview, /End-to-End Speed.*89\.2 tok\/s \(avg 95\.0 tok\/s\)/)
     assert.match(overview, /Turn Duration.*16\.9s \(avg 15\.5s\)/)
     assert.match(overview, /Output \/ Thinking.*3,000 \/ 700/)
-    assert.equal(view.find({ type: 'Collapsible', label: 'Recent Performance Turns' })?.props.description, '2')
-    await view.toggle({ label: 'Recent Performance Turns' })
-    const table = { type: 'Table', label: 'Recent Performance Turns' }
-    assert.deepEqual(view.rowsOf(table), ['37'])
-    assert.deepEqual(view.find(table)?.props.rows, [{ key: '37', cells: {
-      step: 37, ttft: '6.9s', speed: '150.8 tok/s', total: '16.9s', output: '1,508'
+    assert.equal(view.find({ type: 'Collapsible', label: 'Recent Performance Turns' }), null)
+    assert.equal(view.find({ type: 'Collapsible', label: 'Recent Cache Turns' })?.props.description, '1')
+    await view.toggle({ label: 'Recent Cache Turns' })
+    const table = { type: 'Table', label: 'Recent Cache Turns' }
+    assert.deepEqual(view.rowsOf(table), ['0'])
+    assert.deepEqual(view.find(table)?.props.rows, [{ key: '0', cells: {
+      turn: 3, hit: '80%', tokens: '120,000', ttft: '6.9s', speed: '150.8 tok/s', total: '16.9s', tool: 'read_file'
+    } }])
+    await view.post('monitor.updated', { ...snapshot, recentTurns: [] })
+    assert.deepEqual(view.find(table)?.props.rows, [{ key: 'step-37', cells: {
+      turn: '#37', hit: '—', tokens: '—', ttft: '6.9s', speed: '150.8 tok/s', total: '16.9s', tool: ''
     } }])
     await view.post('monitor.updated', { ...snapshot, performance: emptyPerformance })
     assert.ok(view.find({ text: 'No session performance data yet.' }))
-    assert.deepEqual(view.rowsOf(table), [])
+    assert.deepEqual(view.find(table)?.props.rows, [{ key: '0', cells: {
+      turn: 3, hit: '80%', tokens: '120,000', ttft: '—', speed: '—', total: '—', tool: 'read_file'
+    } }])
   } finally {
     await dispose(view)
   }
@@ -279,8 +286,11 @@ test('localizes performance and quota, including unavailable quota and unstarted
   })
   try {
     assert.ok(view.find({ type: 'Card', label: '会话性能' }))
-    assert.match(JSON.stringify(view.tree()), /首字延迟.*6\.9秒（平均 7\.1秒）/)
-    assert.ok(view.find({ type: 'Collapsible', label: '近期性能轮次' }))
+    const zhOverview = JSON.stringify(view.tree())
+    assert.match(zhOverview, /首字延迟.*6\.9s（平均 7\.1s）/)
+    assert.match(zhOverview, /生成速度.*150\.8 tok\/s（平均 165\.2 tok\/s）/)
+    assert.equal(view.find({ type: 'Collapsible', label: '近期性能轮次' }), null)
+    assert.ok(view.find({ type: 'Collapsible', label: '近期缓存轮次' }))
     assert.ok(view.find({ type: 'Card', label: 'Antigravity 额度用量' }))
     assert.ok(view.find({ text: '暂无 Antigravity 额度数据。' }))
     assert.ok(view.find({ text: '额度刷新失败 · agy executable not found' }))

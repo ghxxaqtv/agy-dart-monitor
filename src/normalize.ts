@@ -151,10 +151,14 @@ export function normalizeSnapshot({
       sources: num(stats.sourcesCount), chunks: num(stats.chunksCount)
     },
     composition: compositionRows,
-    recentTurns: rows(diag.recentTurns, 15, true).map(t => ({
-      turn: num(t.turn), tokens: num(t.ctxTokens), hitRatePct: percent(num(t.hitRate) * 100),
-      tool: snapshotText(t.triggerTool, 48), bust: t.isBust === true
-    })),
+    recentTurns: rows(diag.recentTurns, 15, true).map(t => {
+      const stepIndex = typeof t.stepIndex === 'number' && Number.isFinite(t.stepIndex) ? t.stepIndex : undefined
+      return {
+        turn: num(t.turn), ...(stepIndex === undefined ? {} : { stepIndex }),
+        tokens: num(t.ctxTokens), hitRatePct: percent(num(t.hitRate) * 100),
+        tool: snapshotText(t.triggerTool, 48), bust: t.isBust === true
+      }
+    }),
     sessions,
     safety: {
       severity: severity(safety.severity), status: snapshotText(safety.status, 48),

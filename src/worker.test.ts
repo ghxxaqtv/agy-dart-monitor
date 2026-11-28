@@ -48,7 +48,7 @@ test('dispatches the sidecar adapter and normalizes route data through the worke
         transcriptFound: true, resolvedConversationId: id, currentContextTokens: 180_000,
         modelProfile: { id: 'gemini', windowTokens: 1_000_000 }, weightedHitRate: .87,
         ttlKeepalive: { estimatedExpireTs: Date.now() + cooldown, tailReprocessTokens: 2100 },
-        ttlStatus: 'warm', recentTurns: [{ turn: 8, ctxTokens: 180_000, hitRate: .9, triggerTool: 'read_file' }],
+        ttlStatus: 'warm', recentTurns: [{ turn: 8, stepIndex: 15, ctxTokens: 180_000, hitRate: .9, triggerTool: 'read_file' }],
         contextComposition: { fileReads: { estTokens: 580, pct: 20 } }
       }))
       add('stats', () => ({
@@ -89,6 +89,7 @@ test('dispatches the sidecar adapter and normalizes route data through the worke
     assert.equal(snapshot.savings.tokens, 6000)
     assert.equal(snapshot.sources[0]?.title, 'Readme')
     assert.deepEqual(snapshot.performance, performance)
+    assert.equal(snapshot.recentTurns[0]?.stepIndex, 15)
     assert.deepEqual(snapshot.composition, [{ kind: 'fileReads', tokens: 580, percent: 20 }])
     assert.deepEqual(calls.find(call => call.route === 'stats')?.body,
       { cwd: 'D:/dev', scope: 'conversation', conversationId: id, conversationConfirmed: true })

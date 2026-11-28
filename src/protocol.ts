@@ -70,7 +70,7 @@ export type MonitorSnapshot = {
     interceptions: number; sources: number; chunks: number
   }
   composition: { kind: string; tokens: number; percent: number }[]
-  recentTurns: { turn: number; tokens: number; hitRatePct: number; tool: string; bust: boolean }[]
+  recentTurns: { turn: number; stepIndex?: number; tokens: number; hitRatePct: number; tool: string; bust: boolean }[]
   sessions: Session[]
   safety: {
     severity: SafetySeverity
