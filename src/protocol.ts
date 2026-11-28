@@ -1,0 +1,99 @@
+
+export type Scope = 'conversation' | 'app' | 'global'
+export type Target = { scope?: string; conversationId?: string }
+export type SnapshotRequest = { scope?: Scope; conversationId?: string; forceRefresh?: boolean }
+export type CacheWarmth = 'warm' | 'expiring' | 'cold'
+export type SafetySeverity = 'none' | 'medium' | 'high' | 'critical'
+export type Toggle = 'active' | 'cliFilter' | 'readDedup'
+
+export type Session = {
+  id: string
+  title: string
+  workspace: string
+  phase: string
+  contextPct: number | null
+  cache: CacheWarmth | null
+  stall: 'none' | 'suspect' | 'stalled' | 'spinning'
+}
+
+export type IndexedSource = { id: string; title: string; bytes: number; chunks: number }
+export type MonitorSnapshot = {
+  installed: boolean
+  pluginPath: string
+  error?: string
+  version: string
+  scope: Scope
+  requestedConversationId: string
+  conversationId: string
+  protection: { active: boolean; cliFilter: boolean; readDedup: boolean; cutoffBytes: number }
+  context: { tokens: number; windowTokens: number; percent: number; model: string }
+  cache: { warmth: CacheWarmth; estimatedExpireTs: number; hitRatePct: number; tailReprocessTokens: number }
+  savings: {
+    bytes: number; tokens: number; percent: number
+    cliFilterBytes: number; readDedupBytes: number; fastToolsBytes: number
+    interceptions: number; sources: number; chunks: number
+  }
+  composition: { kind: string; tokens: number; percent: number }[]
+  recentTurns: { turn: number; tokens: number; hitRatePct: number; tool: string; bust: boolean }[]
+  sessions: Session[]
+  safety: {
+    severity: SafetySeverity
+    status: string
+    summaryEn: string
+    summaryZh: string
+    guidance: { en: string; zh: string }[]
+    prechecks: number
+    heavyReviews: number
+    recentHeavyReviews: number
+    rateLimits: number
+    heavyEvents: { at: string; model: string; reason: string; chars: number }[]
+  }
+  sources: IndexedSource[]
+}
+
+export type SearchResponse = {
+  hits: { sourceId: string; title: string; score: number; snippet: string }[]
+  totalMatches: number
+}
+export type SourceChunksResponse = {
+  sourceId: string
+  chunks: { ordinal: number; title: string; preview: string }[]
+  totalChunks: number
+}
+export type HandoffResponse = {
+  markdown: string
+  summary: string
+  truncated: boolean
+  hasSafetyContext: boolean
+}
+export type ActionResponse = { ok: boolean; error?: string; deleted: number; reclaimedBytes: number }
+export type DoctorResponse = {
+  status: string
+  healthy: boolean
+  sqliteVersion: string
+  dbSizeBytes: number
+  walSizeBytes: number
+  schemaVersion: string
+  trackedFileReads: number
+  totalEvents: number
+  dbPath: string
+  pluginPath: string
+  version: string
+}
+
+declare module 'orca' {
+  interface PluginRequests {
+    'monitor.snapshot': { input: SnapshotRequest; output: MonitorSnapshot }
+    'monitor.toggle': { input: Target & { target: Toggle; enabled?: boolean }; output: MonitorSnapshot }
+    'monitor.setCutoff': { input: Target & { cutoffBytes: number }; output: MonitorSnapshot }
+    'monitor.search': { input: Target & { query: string; sourceId?: string }; output: SearchResponse }
+    'monitor.sourceChunks': { input: { sourceId: string }; output: SourceChunksResponse }
+    'monitor.handoff': { input: Target & { includeSafety?: boolean }; output: HandoffResponse }
+    'monitor.maintenance': { input: Target & { action: 'purge' | 'maintenance' }; output: ActionResponse }
+    'monitor.watchdogAction': { input: Target & { action: string }; output: MonitorSnapshot }
+    'monitor.doctor': { input: Record<string, never>; output: DoctorResponse }
+  }
+  interface PluginPanelEvents {
+    'monitor.updated': MonitorSnapshot
+  }
+}

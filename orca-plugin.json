@@ -1,0 +1,96 @@
+{
+  "manifestVersion": 2,
+  "id": "agy-dart-monitor",
+  "name": "agy-dart Monitor",
+  "version": "0.1.0",
+  "description": "Live Antigravity agy-dart context, KV cache, safety-monitor burn, and FTS5 monitoring in Orca.",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "agy-dart-monitor",
+        "title": "agy-dart Context",
+        "icon": "activity",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "agy-dart-status",
+        "text": "agy-dart",
+        "icon": "activity",
+        "tone": "neutral",
+        "tooltip": "agy-dart Context Monitor",
+        "command": "agy-dart.refresh"
+      }
+    ],
+    "commands": [
+      {
+        "id": "agy-dart.refresh",
+        "title": "agy-dart: Refresh Context Monitor",
+        "when": "global"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      },
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "agyDartPluginPath",
+        "type": "string",
+        "default": "",
+        "title": "agy-dart plugin directory",
+        "description": "Leave blank to use ~/.gemini/config/plugins/agy-dart. Set a path to use a different trusted local installation."
+      },
+      {
+        "key": "pollIntervalSec",
+        "type": "integer",
+        "default": 5,
+        "minimum": 2,
+        "maximum": 60,
+        "title": "Refresh interval (seconds)"
+      },
+      {
+        "key": "locale",
+        "type": "string",
+        "default": "auto",
+        "title": "Panel language",
+        "enum": [
+          "auto",
+          "zh-CN",
+          "en"
+        ],
+        "enumLabels": [
+          "Auto (Follow Orca)",
+          "简体中文",
+          "English"
+        ]
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ]
+}

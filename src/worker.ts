@@ -1,0 +1,351 @@
+
+import type { OrcaWorkerApi } from 'orca/worker'
+import { openBridge, pluginRoot, scopeOf, sidecarTarget, workspaceConversation, type Bridge, type BridgeFactory } from './agy-dart-bridge'
+import { conversation, errorText, normalizeChunks, normalizeDoctor, normalizeHandoff, normalizeSearch, normalizeSnapshot, num, row, text, type Row } from './normalize'
+import type { MonitorSnapshot, SnapshotRequest, Target, Toggle } from './protocol'
+
+const STATUS_ITEM = 'agy-dart-status'
+const REFRESH_COMMAND = 'agy-dart.refresh'
+const toggleRoutes: Record<Toggle, string> = { active: 'toggle-active', cliFilter: 'cli-filter', readDedup: 'read-dedup' }
+
+type Focus = { cwd: string; conversationId: string }
+type Status = { id: string; text: string; tone: 'neutral' | 'success' | 'warning' | 'danger'; tooltip: string }
+type ViewTarget = { scope: MonitorSnapshot['scope']; conversationId: string }
+type Cached = { snapshot: MonitorSnapshot; signature: string; readAt: number }
+
+let bridgeFactory: BridgeFactory = openBridge
+let stopWorker: (() => Promise<void>) | undefined
+
+export function setBridgeFactoryForTesting(factory: BridgeFactory = openBridge): void {
+  bridgeFactory = factory
+}
+
+export function statusFor(snapshot: MonitorSnapshot, now = Date.now()): Status {
+  const { installed, error, safety, context, cache, savings, protection, sessions } = snapshot
+  const ttlSec = Math.ceil((cache.estimatedExpireTs - now) / 1000)
+  const burn = safety.severity === 'critical' || safety.severity === 'high'
+  const stalled = sessions.some(s => s.stall === 'stalled' || s.stall === 'spinning')
+  const expiry = ttlSec > 0 ? ttlSec < 60 ? ttlSec + 's' : Math.ceil(ttlSec / 60) + 'm' : ''
+  let tone: Status['tone'] = 'neutral'
+  if (installed && !error) {
+    if (burn || context.percent >= 85 || stalled) tone = 'danger'
+    else if (safety.severity === 'medium' || context.percent >= 70 || !protection.active ||
+      cache.warmth === 'expiring' || (cache.warmth === 'warm' && ttlSec > 0 && ttlSec < 60)) tone = 'warning'
+    else if (cache.warmth === 'warm' && context.tokens > 0) tone = 'success'
+  }
+
+  const cacheLabel = cache.warmth === 'warm' ? 'Warm' : cache.warmth === 'expiring' ? 'Expiring' : 'Cold'
+  const cacheText = cacheLabel + (cache.warmth !== 'cold' && expiry ? ' ' + expiry : '')
+  let label = 'agy-dart Idle'
+  if (!installed) label = 'agy-dart: Missing'
+  else if (error) label = 'agy-dart Offline'
+  else if (burn) label = 'Burn Alert!'
+  else if (stalled) label = 'agy-dart Stalled'
+  else if (!protection.active) label = 'agy-dart Paused'
+  else if (context.tokens > 0 && context.windowTokens > 0) {
+    label = 'CTX ' + Math.round(context.percent) + '% · ' + cacheText
+  }
+
+  const count = (n: number) => n.toLocaleString('en-US')
+  const tooltip = [
+    label,
+    ...(!installed || error ? [error || snapshot.pluginPath] : [
+      'Context: ' + count(context.tokens) + ' / ' + count(context.windowTokens) + ' tokens',
+      'KV cache: ' + cacheText + ' · ' + cache.hitRatePct.toFixed(1) + '% hit rate',
+      'Saved: ' + count(savings.tokens) + ' tokens · ' + savings.percent.toFixed(1) + '%',
+      'Safety: ' + (safety.severity === 'none' ? safety.status || 'No active alert' : safety.severity)
+    ]),
+    'Click to refresh'
+  ].join('\n')
+  return { id: STATUS_ITEM, text: label, tone, tooltip }
+}
+
+function requestedTarget(input?: Target): ViewTarget {
+  const id = conversation(input?.conversationId)
+  if (input?.conversationId && !id) throw new Error('Invalid conversation ID')
+  return { scope: scopeOf(input?.scope), conversationId: id }
+}
+
+function watchKey(target: ViewTarget): string {
+  return target.scope + ':' + target.conversationId
+}
+
+const defaultTarget: ViewTarget = { scope: 'conversation', conversationId: '' }
+const defaultKey = watchKey(defaultTarget)
+
+export default function activate(orca: OrcaWorkerApi): void {
+  let stopped = false
+  let queue: Promise<unknown> = Promise.resolve()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let debounce: ReturnType<typeof setTimeout> | undefined
+  let pollInFlight = false
+  let pendingPoll: 'refresh' | 'configure' | undefined
+  let intervalMs = 5000
+  let path = pluginRoot('')
+  let bridge: Bridge | undefined
+  let safety: Row = {}
+  let safetyReadAt = 0
+  let lastStatus = ''
+  const feeds = new Map<string, ViewTarget>()
+  const cache = new Map<string, Cached>()
+
+  function enqueue<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    const next = queue.then(() => {
+      if (stopped || signal?.aborted) throw new Error('Monitor request ended')
+      return work()
+    })
+    queue = next.catch(() => undefined)
+    return next
+  }
+
+  async function readFocus(): Promise<Focus> {
+    const workspace = await orca.host.call('workspace.readContext', undefined, { signal: AbortSignal.timeout(1500) })
+      .catch(() => null)
+    const [workspaces, agents] = await Promise.all([
+      workspace?.workspaceId
+        ? orca.host.call('workspace.list', undefined, { signal: AbortSignal.timeout(1500) }).catch(() => null)
+        : null,
+      orca.host.call('agents.list', undefined, { signal: AbortSignal.timeout(1500) }).catch(() => null)
+    ])
+    const current = workspaces?.workspaces.find(w => w.id === workspace?.workspaceId)
+    if (current?.hostId && current.hostId !== 'local') return { cwd: '', conversationId: '' }
+    const candidates = (agents?.agents ?? [])
+      .filter(a => /^(agy|antigravity)([-_. ]|$)/i.test(a.agent || '') && conversation(a.sessionId))
+      .sort((a, b) => Number(a.state === 'done') - Number(b.state === 'done') || b.stateStartedAt - a.stateStartedAt)
+    return { cwd: current?.path || '', conversationId: conversation(candidates[0]?.sessionId) }
+  }
+
+  async function getBridge(): Promise<Bridge> {
+    return bridge ??= await bridgeFactory(path)
+  }
+
+  async function configure(): Promise<void> {
+    const settings = await orca.settings.get().catch(() => null)
+    const updatedPath = pluginRoot(settings?.agyDartPluginPath)
+    const sec = typeof settings?.pollIntervalSec === 'number' && Number.isFinite(settings.pollIntervalSec)
+      ? Math.max(2, Math.min(60, settings.pollIntervalSec)) : 5
+    intervalMs = sec * 1000
+    if (updatedPath !== path) {
+      const previous = bridge
+      bridge = undefined
+      path = updatedPath
+      safety = {}
+      safetyReadAt = 0
+      cache.clear()
+      await previous?.close()
+    }
+  }
+
+  async function readSafety(source: Bridge, force: boolean): Promise<Row> {
+    const now = Date.now()
+    if (force || now - safetyReadAt >= 15_000) {
+      safetyReadAt = now
+      try { safety = await source.request('safety-audit', { forceRefresh: force }) }
+      catch (error) { orca.log('agy-dart safety audit: ' + errorText(error)) }
+    }
+    return safety
+  }
+
+  async function snapshot(target: ViewTarget, focus: Focus, force = false, cachedForMs = 0): Promise<MonitorSnapshot> {
+    const key = watchKey(target)
+    const prior = cache.get(key)
+    if (!force && prior && Date.now() - prior.readAt < cachedForMs) return prior.snapshot
+    const base = { pluginPath: path, scope: target.scope, requestedConversationId: target.conversationId }
+    let next: MonitorSnapshot
+    let source: Bridge | undefined
+    try {
+      source = await getBridge()
+      let id = target.conversationId || focus.conversationId
+      const watchdog = await source.request('watchdog', sidecarTarget(target.scope, id, focus.cwd))
+      id ||= workspaceConversation(watchdog, focus.cwd)
+      const diag = await source.request('cache-diag', sidecarTarget(target.scope, id, focus.cwd))
+      id ||= conversation(diag.resolvedConversationId) ||
+        conversation(row(watchdog.ttlKeepalive).conversationId) || conversation(row(watchdog.current).conversationId)
+      const stats = await source.request('stats', sidecarTarget(target.scope, id, focus.cwd))
+      const report = await readSafety(source, force)
+      const sources = await source.listSources(target.scope, stats).catch(error => {
+        orca.log('agy-dart indexed sources: ' + errorText(error))
+        return []
+      })
+      next = normalizeSnapshot({ ...base, conversationId: id, stats, diag, watchdog, safety: report, sources, version: source.version })
+    } catch (error) {
+      next = normalizeSnapshot({ ...base, conversationId: target.conversationId, installed: source !== undefined,
+        version: source?.version, error: errorText(error) })
+    }
+
+    if (stopped) return next
+    const signature = JSON.stringify(next)
+    if (key === defaultKey || [...feeds.values()].some(feed => watchKey(feed) === key)) {
+      cache.set(key, { snapshot: next, signature, readAt: Date.now() })
+    }
+    if (force || signature !== prior?.signature) orca.panels.post('monitor.updated', next)
+    if (key === defaultKey) {
+      const status = statusFor(next)
+      const statusSignature = JSON.stringify(status)
+      if (statusSignature !== lastStatus) {
+        try {
+          await orca.host.call('statusBar.update', status, { signal: AbortSignal.timeout(1500) })
+          lastStatus = statusSignature
+        } catch { /* Orca can be disconnected or headless. */ }
+      }
+    }
+    return next
+  }
+
+  async function refreshAll(force = false): Promise<void> {
+    const focus = await readFocus()
+    await snapshot(defaultTarget, focus, force)
+    const refreshed = new Set([defaultKey])
+    for (const target of feeds.values()) {
+      const key = watchKey(target)
+      if (refreshed.has(key)) continue
+      refreshed.add(key)
+      await snapshot(target, focus, false)
+    }
+  }
+
+  function schedule(): void {
+    clearTimeout(timer)
+    if (!stopped) timer = setTimeout(() => kick(), intervalMs)
+  }
+
+  function kick(reconfigure = false): void {
+    if (stopped) return
+    if (pollInFlight) {
+      pendingPoll = reconfigure || pendingPoll === 'configure' ? 'configure' : 'refresh'
+      return
+    }
+    pollInFlight = true
+    clearTimeout(timer)
+    void enqueue(async () => {
+      if (reconfigure) await configure()
+      await refreshAll()
+    }).catch(error => {
+      if (!stopped) orca.log('agy-dart refresh: ' + errorText(error))
+    }).finally(() => {
+      pollInFlight = false
+      const pending = pendingPoll
+      pendingPoll = undefined
+      if (pending) kick(pending === 'configure')
+      else schedule()
+    })
+  }
+
+  function onContextChange(): void {
+    clearTimeout(debounce)
+    debounce = setTimeout(() => kick(), 250)
+  }
+
+  function watch(panel: string, target: ViewTarget): void {
+    feeds.delete(panel)
+    if (watchKey(target) !== defaultKey) feeds.set(panel, target)
+    while (feeds.size > 4) {
+      const oldest = feeds.keys().next().value
+      if (oldest === undefined) break
+      feeds.delete(oldest)
+    }
+    const keep = new Set([defaultKey, ...Array.from(feeds.values(), watchKey)])
+    for (const key of cache.keys()) if (!keep.has(key)) cache.delete(key)
+  }
+
+  async function targeted(input: Target) {
+    const target = requestedTarget(input)
+    const focus = await readFocus()
+    const state = await snapshot(target, focus, false, 1000)
+    if (state.error) throw new Error(state.error)
+    if (target.scope === 'conversation' && !state.conversationId) {
+      throw new Error('No Antigravity conversation is available. Choose App or Global scope.')
+    }
+    return { target, focus, body: sidecarTarget(target.scope, state.conversationId, focus.cwd), source: await getBridge() }
+  }
+
+  async function mutate(input: Target, route: string, data: Row): Promise<MonitorSnapshot> {
+    const { target, focus, body, source } = await targeted(input)
+    await source.request(route, { ...body, ...data })
+    const result = await snapshot(target, focus, true)
+    if (watchKey(target) !== defaultKey) await snapshot(defaultTarget, focus)
+    return result
+  }
+
+  const subscriptions = [
+    orca.commands.register(REFRESH_COMMAND, () => enqueue(() => refreshAll(true))),
+    orca.events.on('workspace.changed', onContextChange),
+    orca.events.on('agent.status.changed', onContextChange),
+    orca.settings.onDidChange(change => {
+      if (change.key === 'pollIntervalSec' || change.key === 'agyDartPluginPath') kick(true)
+    }),
+    orca.panels.handle('monitor.snapshot', (input: SnapshotRequest, ctx) => enqueue(async () => {
+      const target = requestedTarget(input)
+      watch(ctx.panel.id, target)
+      return snapshot(target, await readFocus(), input?.forceRefresh === true, 1000)
+    }, ctx.signal)),
+    orca.panels.handle('monitor.toggle', (input, ctx) => enqueue(async () => {
+      if (!Object.hasOwn(toggleRoutes, input.target) || (input.enabled !== undefined && typeof input.enabled !== 'boolean')) {
+        throw new Error('Invalid protection setting')
+      }
+      const data = input.enabled === undefined ? {} : input.target === 'active'
+        ? { paused: !input.enabled } : { enabled: input.enabled }
+      return mutate(input, toggleRoutes[input.target], data)
+    }, ctx.signal)),
+    orca.panels.handle('monitor.setCutoff', (input, ctx) => enqueue(async () => {
+      if (!Number.isSafeInteger(input.cutoffBytes) || input.cutoffBytes < 0 || input.cutoffBytes > 64 * 1024 * 1024) {
+        throw new Error('Invalid cutoff in bytes')
+      }
+      return mutate(input, 'cutoff', { cutoff: input.cutoffBytes })
+    }, ctx.signal)),
+    orca.panels.handle('monitor.search', (input, ctx) => enqueue(async () => {
+      const query = typeof input.query === 'string' ? input.query.trim().slice(0, 512) : ''
+      if (!query) return { hits: [], totalMatches: 0 }
+      const { body, source } = await targeted(input)
+      return normalizeSearch(await source.request('search', { ...body, query, sourceId: input.sourceId }))
+    }, ctx.signal)),
+    orca.panels.handle('monitor.sourceChunks', (input, ctx) => enqueue(async () => {
+      if (typeof input.sourceId !== 'string' || !input.sourceId.trim() || input.sourceId.length > 128) throw new Error('Invalid source ID')
+      return normalizeChunks(await (await getBridge()).request('source-chunks', { sourceId: input.sourceId }))
+    }, ctx.signal)),
+    orca.panels.handle('monitor.handoff', (input, ctx) => enqueue(async () => {
+      const { body, source } = await targeted(input)
+      return normalizeHandoff(await source.request('handoff', { ...body, includeSafety: input.includeSafety === true, maxBytes: 15_000 }))
+    }, ctx.signal)),
+    orca.panels.handle('monitor.maintenance', (input, ctx) => enqueue(async () => {
+      if (input.action !== 'purge' && input.action !== 'maintenance') throw new Error('Invalid maintenance action')
+      try {
+        const { target, focus, body, source } = await targeted(input)
+        const result = await source.request(input.action, input.action === 'maintenance' ? { action: 'prune' } : body)
+        await snapshot(target, focus, true)
+        if (watchKey(target) !== defaultKey) await snapshot(defaultTarget, focus)
+        const deleted = ['deletedSources', 'deletedEvents', 'deletedFileReads', 'deletedFileSnapshots',
+          'deletedGhostInterceptions', 'deletedCheckpoints', 'deletedOutlineCache']
+          .reduce((count, field) => count + num(result[field]), 0)
+        return { ok: true, deleted, reclaimedBytes: num(result.reclaimedBytes) }
+      } catch (error) {
+        return { ok: false, deleted: 0, reclaimedBytes: 0, error: errorText(error) }
+      }
+    }, ctx.signal)),
+    orca.panels.handle('monitor.watchdogAction', (input, ctx) => enqueue(async () => {
+      if (!['ack', 'snooze', 'clear', 'markIdle'].includes(input.action)) throw new Error('Invalid watchdog action')
+      return mutate(input, 'watchdog/action', { action: input.action })
+    }, ctx.signal)),
+    orca.panels.handle('monitor.doctor', (_input, ctx) => enqueue(async () => {
+      const source = await getBridge()
+      return normalizeDoctor(await source.request('doctor'), path, source.version)
+    }, ctx.signal))
+  ]
+
+  stopWorker = async () => {
+    stopped = true
+    clearTimeout(timer)
+    clearTimeout(debounce)
+    for (const sub of subscriptions) sub.dispose()
+    await queue
+    await bridge?.close()
+  }
+
+  kick(true)
+}
+
+export async function deactivate(): Promise<void> {
+  const stop = stopWorker
+  stopWorker = undefined
+  await stop?.()
+}

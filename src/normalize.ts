@@ -1,0 +1,194 @@
+
+import type { CacheWarmth, DoctorResponse, HandoffResponse, MonitorSnapshot, SafetySeverity, Scope, SearchResponse, Session, SourceChunksResponse } from './protocol'
+
+export type Row = Record<string, unknown>
+
+export function row(value: unknown): Row {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Row : {}
+}
+
+export function rows(value: unknown, max: number, latest = false): Row[] {
+  if (!Array.isArray(value)) return []
+  return (latest ? value.slice(-max) : value.slice(0, max)).map(row)
+}
+
+export function num(value: unknown): number {
+  const n = typeof value === 'number' || typeof value === 'string' ? Number(value) : 0
+  return Number.isFinite(n) ? n : 0
+}
+
+export function text(value: unknown, max = 128): string {
+  if (typeof value !== 'string') return ''
+  const clean = value.slice(0, max + 1).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim()
+  const encoded = Buffer.from(clean, 'utf8')
+  return encoded.length > max ? encoded.subarray(0, max - 3).toString('utf8').replace(/\uFFFD$/, '') + '…'
+    : encoded.toString('utf8')
+}
+
+export function errorText(error: unknown): string {
+  return text(error instanceof Error ? error.message : String(error), 500) || 'agy-dart is unavailable'
+}
+
+export function conversation(value: unknown): string {
+  const id = typeof value === 'string' ? value.trim() : ''
+  return /^[\w.-]{1,128}$/.test(id) && id !== '.' && !id.includes('..') &&
+    !/^(default|all|lifetime|app|__unbound__|unknown|null|undefined|none)$/i.test(id) ? id : ''
+}
+
+const percent = (value: number) => Math.min(100, Math.max(0, value))
+
+export function contextPercent(tokens: number, window: number): number {
+  return window > 0 ? percent(tokens / window * 100) : 0
+}
+
+function warmth(status: unknown, expiry: number, now: number): CacheWarmth {
+  if (status === 'cold' || status === 'expired') return 'cold'
+  if (expiry > 0) {
+    if (expiry <= now) return 'cold'
+    return expiry - now < 60_000 ? 'expiring' : 'warm'
+  }
+  return status === 'warm' || status === 'expiring' ? status : 'cold'
+}
+
+function severity(value: unknown): SafetySeverity {
+  if (value === 'high' || value === 'critical') return value
+  return value === 'warn' || value === 'warning' || value === 'medium' ? 'medium' : 'none'
+}
+
+function expiryFor(diag: Row): number {
+  const plannerTs = typeof diag.lastPlannerAt === 'string' ? Date.parse(diag.lastPlannerAt) : NaN
+  const ttlMs = num(diag.cacheTtlSec) * 1000
+  return Number.isFinite(plannerTs) && ttlMs > 0
+    ? plannerTs + ttlMs : num(row(diag.ttlKeepalive).estimatedExpireTs)
+}
+
+export function normalizeSnapshot({
+  pluginPath, scope, requestedConversationId, conversationId, stats = {}, diag = {},
+  watchdog = {}, safety = {}, sources = [], version = '', installed = true, error, now = Date.now()
+}: {
+  pluginPath: string; scope: Scope; requestedConversationId: string; conversationId: string
+  stats?: Row; diag?: Row; watchdog?: Row; safety?: Row; sources?: Row[]; version?: string
+  installed?: boolean; error?: string; now?: number
+}): MonitorSnapshot {
+  const selected = [row(watchdog.current), ...rows(watchdog.sessions, 20)]
+    .find(s => conversation(s.conversationId) === conversationId && conversationId)
+  const windowTokens = num(row(diag.modelProfile).windowTokens) || num(selected?.windowTokens)
+  const tokens = num(diag.currentContextTokens) || num(selected?.contextTokens)
+  const expiry = expiryFor(diag)
+  const cacheWarmth = warmth(diag.ttlStatus, expiry, now)
+  const breakdown = row(stats.breakdown)
+  const safetyWindow = row(safety.window)
+  const sessions: Session[] = []
+  const seen = new Set<string>()
+  for (const s of [...rows(watchdog.alertingSessions, 20), ...rows(watchdog.sessions, 20), row(watchdog.current)]) {
+    const id = conversation(s.conversationId)
+    if (!id || seen.has(id) || sessions.length >= 20) continue
+    seen.add(id)
+    const stall = s.rawSeverity === 'spinning' || s.severity === 'spinning' ? 'spinning'
+      : s.severity === 'stalled' ? 'stalled'
+      : s.severity === 'suspect' ? 'suspect' : 'none'
+    const sessionExpiry = num(s.estimatedExpireTs)
+    const ka = row(watchdog.ttlKeepalive)
+    const knownExpiry = sessionExpiry || (id === ka.conversationId ? num(ka.estimatedExpireTs) : 0)
+    const sessionCache = s.ttlStatus ?? s.cacheTemperature
+    sessions.push({
+      id, title: text(s.convTitle, 100) || id, workspace: text(s.workspaceLabel, 64),
+      phase: text(s.phase, 32),
+      contextPct: num(s.windowTokens) > 0 ? contextPercent(num(s.contextTokens), num(s.windowTokens)) : null,
+      cache: id === conversationId && diag.transcriptFound === true ? cacheWarmth
+        : knownExpiry || sessionCache ? warmth(sessionCache, knownExpiry, now) : null,
+      stall
+    })
+  }
+
+  const composition = row(diag.contextComposition)
+  const subagents = row(diag.subagentBreakdown)
+  const compositionRows = ['user', 'thinking', 'assistant', 'toolCalls', 'fileReads', 'toolResults', 'media']
+    .map(kind => ({ kind, tokens: num(row(composition[kind]).estTokens), percent: num(row(composition[kind]).pct) }))
+    .filter(entry => entry.tokens > 0)
+  if (num(subagents.subagentTrafficEstTokens) > 0) {
+    compositionRows.push({ kind: 'subagents', tokens: num(subagents.subagentTrafficEstTokens), percent: num(subagents.subagentSharePct) })
+  }
+
+  const saved = stats.keptOutBytes === undefined
+    ? Math.max(0, num(stats.totalRawBytes) - num(stats.totalReturnedBytes)) : num(stats.keptOutBytes)
+  return {
+    installed, pluginPath: text(pluginPath, 1024), ...(error ? { error: text(error, 500) } : {}),
+    scope, requestedConversationId, conversationId, version: text(stats.version) || text(version),
+    protection: {
+      active: installed && stats.isPaused !== true,
+      cliFilter: installed && stats.cliFilterEnabled !== false,
+      readDedup: installed && stats.readDedupEnabled !== false,
+      cutoffBytes: stats.cutoffBytes === undefined ? 45 * 1024 : num(stats.cutoffBytes)
+    },
+    context: { tokens, windowTokens, percent: contextPercent(tokens, windowTokens), model: text(diag.currentModel) || text(row(diag.modelProfile).id) || text(selected?.model) },
+    cache: {
+      warmth: cacheWarmth, estimatedExpireTs: expiry,
+      hitRatePct: percent(num(diag.weightedHitRate) * 100),
+      tailReprocessTokens: num(row(diag.ttlKeepalive).tailReprocessTokens) || num(row(watchdog.ttlKeepalive).tailReprocessTokens)
+    },
+    savings: {
+      bytes: saved,
+      tokens: stats.tokensKeptOut === undefined ? Math.round(saved / 4) : num(stats.tokensKeptOut),
+      percent: percent(stats.savingsPercent === undefined ? contextPercent(saved, num(stats.totalRawBytes)) : num(stats.savingsPercent)),
+      cliFilterBytes: num(breakdown.cliFilterSavedBytes), readDedupBytes: num(breakdown.dedupSavedBytes),
+      fastToolsBytes: num(breakdown.fastToolSavedBytes), interceptions: num(breakdown.interceptions),
+      sources: num(stats.sourcesCount), chunks: num(stats.chunksCount)
+    },
+    composition: compositionRows,
+    recentTurns: rows(diag.recentTurns, 15, true).map(t => ({
+      turn: num(t.turn), tokens: num(t.ctxTokens), hitRatePct: percent(num(t.hitRate) * 100),
+      tool: text(t.triggerTool, 48), bust: t.isBust === true
+    })),
+    sessions,
+    safety: {
+      severity: severity(safety.severity), status: text(safety.status, 48),
+      summaryEn: text(safety.summaryEn, 400), summaryZh: text(safety.summaryZh, 400),
+      guidance: rows(safety.actions, 4).map(a => ({ en: text(a.labelEn, 200), zh: text(a.labelZh, 200) })),
+      prechecks: num(safetyWindow.precheckCount), heavyReviews: num(safetyWindow.heavyReviewCount),
+      recentHeavyReviews: num(safetyWindow.recentHeavyBurst5m),
+      rateLimits: num(safetyWindow.rateLimit429Count) + num(safetyWindow.fallbackEscalationCount),
+      heavyEvents: rows(safety.recentHeavyEvents, 10, true).map(e => ({
+        at: text(e.ts, 32), model: text(e.model, 48), reason: text(e.reason, 64), chars: num(e.chars)
+      }))
+    },
+    sources: sources.slice(0, 25).flatMap(s => {
+      const id = text(s.id, 96)
+      return id ? [{ id, title: text(s.label, 96) || id, bytes: num(s.bytes_total), chunks: num(s.chunk_count) }] : []
+    })
+  }
+}
+
+export function normalizeSearch(data: Row): SearchResponse {
+  return {
+    hits: rows(data.hits, 30).map(h => ({
+      sourceId: text(h.sourceId, 96), title: text(h.title, 100),
+      score: num(h.rrfScore), snippet: text(h.snippet, 320)
+    })),
+    totalMatches: num(data.totalMatches)
+  }
+}
+
+export function normalizeChunks(data: Row): SourceChunksResponse {
+  return {
+    sourceId: text(data.sourceId, 96), totalChunks: Array.isArray(data.chunks) ? data.chunks.length : 0,
+    chunks: rows(data.chunks, 25).map(c => ({ ordinal: num(c.ord), title: text(c.title, 100), preview: text(c.body, 380) }))
+  }
+}
+
+export function normalizeHandoff(data: Row): HandoffResponse {
+  const supplied = typeof data.markdown === 'string' ? data.markdown : ''
+  const bytes = Buffer.from(supplied.slice(0, 15_501), 'utf8')
+  const capped = bytes.length > 15_500
+  const markdown = capped ? bytes.subarray(0, 15_500).toString('utf8').replace(/\uFFFD$/, '') + '\n…' : supplied
+  return { markdown, summary: text(data.summary, 240), truncated: capped || data.truncated === true, hasSafetyContext: data.hasSafetyContext === true }
+}
+
+export function normalizeDoctor(data: Row, pluginPath: string, version: string): DoctorResponse {
+  return {
+    status: text(data.status, 80) || 'Unknown', healthy: data.allOk === true,
+    sqliteVersion: text(data.sqliteVersion, 48), schemaVersion: text(String(data.schemaVersion ?? ''), 48),
+    dbSizeBytes: num(data.dbSizeBytes), walSizeBytes: num(data.walSizeBytes), trackedFileReads: num(data.trackedFileReads),
+    totalEvents: num(data.totalEvents), dbPath: text(data.dbPath, 1024), pluginPath: text(pluginPath, 1024), version
+  }
+}
