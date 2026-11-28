@@ -1,11 +1,11 @@
 
 import type { OrcaWorkerApi } from 'orca/worker'
-import { openBridge, pluginRoot, scopeOf, sidecarTarget, workspaceConversation, type Bridge, type BridgeFactory } from './agy-dart-bridge'
+import { openBridge, pluginRoot, scopeOf, sidecarTarget, supportsCompactDb, workspaceConversation, type Bridge, type BridgeFactory } from './agy-dart-bridge'
 import { readQuota, storedQuota, unavailableQuota } from './antigravity-quota'
 import { readPerformance } from './antigravity-telemetry'
 import { currencyMode, formatMoney } from './cost'
 import { DEFAULT_USD_TO_CNY, fallbackExchangeRate, FX_TTL_MS, readExchangeRate, storedExchangeRate } from './exchange-rate'
-import { conversation, emptyPerformance, errorText, normalizeChunks, normalizeDoctor, normalizeHandoff, normalizeSearch, normalizeSnapshot, num, row, type Row } from './normalize'
+import { conversation, emptyPerformance, errorText, normalizeChunks, normalizeDoctor, normalizeHandoff, normalizeSearch, normalizeSnapshot, num, row, rows, type Row } from './normalize'
 import type { AntigravityQuota, CurrencyMode, ExchangeRate, MonitorSnapshot, PerformanceSummary, SnapshotRequest, Target, Toggle } from './protocol'
 
 const STATUS_ITEM = 'agy-dart-status'
@@ -262,10 +262,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       let id = target.conversationId || focus.conversationId
       const watchdog = await source.request('watchdog', sidecarTarget(target.scope, id, focus.cwd))
       id ||= workspaceConversation(watchdog, focus.cwd)
-      const diag = await source.request('cache-diag', sidecarTarget(target.scope, id, focus.cwd))
+      const unbound = target.scope === 'conversation' && !id && Boolean(focus.cwd) &&
+        [row(watchdog.current), ...rows(watchdog.sessions, 40)].some(s =>
+          s.isSubagent !== true && typeof s.cwd === 'string' && s.cwd.trim() !== '')
+      const diag = await source.request('cache-diag', sidecarTarget(target.scope, id, focus.cwd, unbound))
       id ||= conversation(diag.resolvedConversationId) ||
-        conversation(row(watchdog.ttlKeepalive).conversationId) || conversation(row(watchdog.current).conversationId)
-      const stats = await source.request('stats', sidecarTarget(target.scope, id, focus.cwd))
+        (unbound ? '' : conversation(row(watchdog.ttlKeepalive).conversationId) || conversation(row(watchdog.current).conversationId))
+      const stats = await source.request('stats', sidecarTarget(target.scope, id, focus.cwd, unbound && !id))
       const report = await readSafety(source, force)
       const sources = await source.listSources(target.scope, stats).catch(error => {
         orca.log('agy-dart indexed sources: ' + errorText(error))
@@ -417,8 +420,19 @@ export default function activate(orca: OrcaWorkerApi): void {
       return normalizeHandoff(await source.request('handoff', { ...body, includeSafety: input.includeSafety === true, maxBytes: 15_000 }))
     }, ctx.signal)),
     orca.panels.handle('monitor.maintenance', (input, ctx) => enqueue(async () => {
-      if (input.action !== 'purge' && input.action !== 'maintenance') throw new Error('Invalid maintenance action')
+      if (input.action !== 'purge' && input.action !== 'maintenance' && input.action !== 'compact') {
+        throw new Error('Invalid maintenance action')
+      }
       try {
+        if (input.action === 'compact') {
+          const source = await getBridge()
+          if (!supportsCompactDb(source.version)) {
+            return { ok: false, deleted: 0, reclaimedBytes: 0, error: 'Lossless DB compaction requires agy-dart 1.10.0 or newer.' }
+          }
+          const result = await source.request('maintenance', { action: 'vacuum_only' })
+          await refreshAll(true)
+          return { ok: true, deleted: 0, reclaimedBytes: num(result.reclaimedBytes) }
+        }
         const { target, focus, body, source } = await targeted(input)
         const result = await source.request(input.action, input.action === 'maintenance' ? { action: 'prune' } : body)
         await snapshot(target, focus, true)

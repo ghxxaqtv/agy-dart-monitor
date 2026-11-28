@@ -2,7 +2,7 @@
 import { mock } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
-import { bindRoutes } from './agy-dart-bridge'
+import { bindRoutes, workspaceConversation } from './agy-dart-bridge'
 import { fallbackExchangeRate, FX_TTL_MS } from './exchange-rate'
 import { emptyPerformance, normalizeHandoff, normalizeSearch, normalizeSnapshot, type Row } from './normalize'
 import type { AntigravityQuota, ExchangeRate, PerformanceSummary, PerformanceTurn } from './protocol'
@@ -51,7 +51,8 @@ test('dispatches the sidecar adapter and normalizes route data through the worke
       add('cache-diag', () => ({
         transcriptFound: true, resolvedConversationId: id, currentContextTokens: 180_000,
         modelProfile: { id: 'gemini', windowTokens: 1_000_000 }, weightedHitRate: .87,
-        ttlKeepalive: { estimatedExpireTs: Date.now() + cooldown, tailReprocessTokens: 2100 },
+        ttlKeepalive: { estimatedExpireTs: Date.now() + cooldown, tailReprocessTokens: 2100, shortCliffSkip: { skippedReason: 'short_cliff_churn' } },
+        shortGapColdSummary: { count: 3, recentChurn: true },
         ttlStatus: 'warm', recentTurns: [{ turn: 8, stepIndex: 15, ctxTokens: 180_000, hitRate: .9, triggerTool: 'read_file' }],
         contextComposition: { fileReads: { estTokens: 580, pct: 20 } }
       }))
@@ -67,13 +68,19 @@ test('dispatches the sidecar adapter and normalizes route data through the worke
       add('source-chunks', () => ({ ok: true, sourceId: 'src-1', chunks: [{ ord: 0, body: 'body', title: 'Readme' }] }))
       add('handoff', () => ({ ok: true, markdown: '# Brief', hasSafetyContext: true }))
       add('watchdog/action', () => ({ ok: true }))
-      add('maintenance', () => ({ ok: true, deletedEvents: 2, reclaimedBytes: 4096 }))
+      add('maintenance', body => body.action === 'vacuum_only'
+        ? { ok: true, vacuumed: true, reclaimedBytes: 8192 }
+        : { ok: true, deletedEvents: 2, reclaimedBytes: 4096 })
       add('purge', () => ({ ok: false, error: 'SQLite busy' }))
-      add('doctor', () => ({ status: 'HEALTHY', allOk: true, sqliteVersion: '3.50', schemaVersion: 4, dbSizeBytes: 4096, walSizeBytes: 2048, trackedFileReads: 2, totalEvents: 4 }))
+      add('doctor', () => ({
+        status: 'HEALTHY', allOk: true, sqliteVersion: '3.50', schemaVersion: 4, dbSizeBytes: 4096, walSizeBytes: 2048,
+        storageHealth: { dbSizeBytes: 4096, walSizeBytes: 2048, reclaimableBytes: 1024, reclaimablePct: 25, lastVacuumAt: '2026-11-28T10:00:00Z' },
+        trackedFileReads: 2, totalEvents: 4
+      }))
     }
   })
   main.setBridgeFactoryForTesting(async () => ({
-    version: '1.9.4', request,
+    version: '1.10.4', request,
     listSources: async () => [{ id: 'src-1', label: 'Readme', bytes_total: 4000, chunk_count: 1 }],
     close: () => { closed++ }
   }))
@@ -90,6 +97,9 @@ test('dispatches the sidecar adapter and normalizes route data through the worke
     assert.equal(snapshot.context.percent, 18)
     assert.equal(snapshot.cache.warmth, 'warm')
     assert.equal(snapshot.cache.hitRatePct, 87)
+    assert.equal(snapshot.cache.shortGapColdCount, 3)
+    assert.equal(snapshot.cache.shortGapChurn, true)
+    assert.equal(snapshot.cache.shortCliffSkipped, true)
     assert.equal(snapshot.savings.tokens, 6000)
     assert.equal(snapshot.sources[0]?.title, 'Readme')
     assert.deepEqual(snapshot.performance, performance)
@@ -117,6 +127,11 @@ test('dispatches the sidecar adapter and normalizes route data through the worke
     assert.equal(doctor.healthy, true)
     assert.equal(doctor.schemaVersion, '4')
     assert.equal(doctor.walSizeBytes, 2048)
+    assert.equal(doctor.reclaimableBytes, 1024)
+    assert.equal(doctor.reclaimablePct, 25)
+    assert.equal(doctor.lastVacuumAt, '2026-11-28T10:00:00Z')
+    assert.deepEqual(await worker.request('monitor.maintenance', { action: 'compact', scope: 'global' }),
+      { ok: true, deleted: 0, reclaimedBytes: 8192 })
     assert.deepEqual(await worker.request('monitor.maintenance', { action: 'maintenance', scope: 'global' }),
       { ok: true, deleted: 2, reclaimedBytes: 4096 })
     assert.equal((await worker.request('monitor.maintenance', { action: 'purge' })).error, 'SQLite busy')
@@ -247,7 +262,7 @@ test('coalesces context events, reloads the bridge for settings changes, and sto
         orca.panels.handle('monitor.doctor', async () => {
           await orca.settings.set('agyDartPluginPath', './alternate-agy-dart')
           return { status: 'test', healthy: true, dbPath: '', pluginPath: '', version: '', sqliteVersion: '', schemaVersion: '',
-            dbSizeBytes: 0, walSizeBytes: 0, trackedFileReads: 0, totalEvents: 0 }
+            dbSizeBytes: 0, walSizeBytes: 0, reclaimableBytes: 0, reclaimablePct: 0, lastVacuumAt: '', trackedFileReads: 0, totalEvents: 0 }
         })
       }
     }, { host })
@@ -449,5 +464,47 @@ test('falls back to expired stored FX or the default and skips live FX in USD mo
     }
   } finally {
     main.setExchangeRateReaderForTesting(offlineFx)
+  }
+})
+
+test('supports v1.10.4 parent-workspace binding, cross-workspace unbound isolation, and compact version guard', async () => {
+  assert.equal(workspaceConversation({
+    sessions: [
+      { conversationId: 'parent-1', cwd: 'D:/program/monorepo' },
+      { conversationId: 'sub-1', cwd: 'D:/program/monorepo/apps/web', isSubagent: true }
+    ]
+  }, 'D:/program/monorepo/apps/web'), 'parent-1')
+  assert.equal(workspaceConversation({
+    sessions: [{ conversationId: 'root-1', cwd: 'D:/' }]
+  }, 'D:/program/monorepo'), '')
+
+  const seen: { route: string; body: Row }[] = []
+  main.setBridgeFactoryForTesting(async () => ({
+    version: '1.9.4', close() {}, listSources: async () => [],
+    request: async (route, body = {}) => {
+      seen.push({ route, body })
+      if (route === 'watchdog') return { current: { conversationId: 'other-conv', cwd: 'D:/other-repo' }, sessions: [] }
+      return {}
+    }
+  }))
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws', branch: 'main', displayName: 'New', terminals: [] },
+      'workspace.list': { workspaces: [{ id: 'ws', name: 'New', kind: 'folder', path: 'D:/unmatched-repo', branch: 'main', hostId: null }], truncated: false },
+      'agents.list': { agents: [] }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const snap = await worker.request('monitor.snapshot', {})
+    assert.equal(snap.conversationId, '')
+    assert.equal(seen.find(c => c.route === 'cache-diag')?.body.fromSidecarHost, true)
+    assert.equal(seen.find(c => c.route === 'stats')?.body.fromSidecarHost, true)
+    const compact = await worker.request('monitor.maintenance', { action: 'compact', scope: 'global' })
+    assert.equal(compact.ok, false)
+    assert.match(compact.error ?? '', /1\.10\.0/)
+  } finally {
+    await worker.deactivate()
+    main.setBridgeFactoryForTesting()
   }
 })

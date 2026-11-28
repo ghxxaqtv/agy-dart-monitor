@@ -28,7 +28,8 @@ const snapshot: MonitorSnapshot = {
   requestedConversationId: '', conversationId: 'live-123',
   protection: { active: true, cliFilter: true, readDedup: true, cutoffBytes: 46080 },
   context: { tokens: 120_000, windowTokens: 1_000_000, percent: 12, model: 'Gemini Pro' },
-  cache: { warmth: 'warm', estimatedExpireTs: Date.now() + 360_000, hitRatePct: 84.5, tailReprocessTokens: 2000 },
+  cache: { warmth: 'warm', estimatedExpireTs: Date.now() + 360_000, hitRatePct: 84.5, tailReprocessTokens: 2000,
+    shortGapColdCount: 0, shortGapChurn: false, shortCliffSkipped: false },
   cost: computeCost({
     currentModel: 'claude-sonnet', uncachedInputTokensTotal: 100_000, cachedTokensTotal: 200_000,
     cacheCreationTokensTotal: 10_000, outputTokensTotal: 1500, thinkingTokensTotal: 500,
@@ -97,11 +98,12 @@ test('shows overview, changes tabs, switches conversations and requests scoped c
       },
       'monitor.doctor': () => ({
         healthy: true, status: 'HEALTHY', sqliteVersion: '3.50', dbSizeBytes: 4096, walSizeBytes: 2048,
+        reclaimableBytes: 1024, reclaimablePct: 25, lastVacuumAt: '',
         schemaVersion: '4', trackedFileReads: 5, totalEvents: 24, dbPath: 'ctx.db', pluginPath: data.pluginPath, version: data.version
       }),
       'monitor.maintenance': input => {
         calls.push(['cleanup', input])
-        return { ok: true, deleted: 2, reclaimedBytes: 512 }
+        return { ok: true, deleted: input.action === 'compact' ? 0 : 2, reclaimedBytes: input.action === 'compact' ? 2048 : 512 }
       }
     }
   })
@@ -138,6 +140,10 @@ test('shows overview, changes tabs, switches conversations and requests scoped c
     await view.select(tabs, 'controls')
     assert.equal(view.valueOf(tabs), 'controls')
     assert.match(JSON.stringify(view.tree()), /SQLite version.*3.50/)
+    assert.match(JSON.stringify(view.tree()), /Reclaimable space.*1 KiB \(25%\)/)
+    await view.press({ text: 'Compact DB' })
+    assert.deepEqual(calls.at(-1), ['cleanup', { scope: 'global', action: 'compact' }])
+    assert.ok(view.find({ text: 'Compacted DB · reclaimed 2 KiB.' }))
     await view.toggle({ label: 'CLI Output Filter' })
     assert.deepEqual(calls.at(-1), ['toggle', { scope: 'conversation', conversationId: 'other-123', target: 'cliFilter', enabled: false }])
     assert.equal(view.valueOf({ label: 'CLI Output Filter' }), false)
@@ -398,6 +404,8 @@ test('localizes the cost details and empty state with fallback FX', async () => 
     await view.post('monitor.updated', { ...snapshot, cost: emptyCost })
     assert.equal(view.find(section)?.props.description, '—')
     assert.ok(view.find({ text: '暂无词元用量记录。' }))
+    await view.post('monitor.updated', { ...snapshot, cache: { ...snapshot.cache, shortGapColdCount: 2, shortGapChurn: true, shortCliffSkipped: true } })
+    assert.match(JSON.stringify(view.tree()), /短间隔冷崖.*2 · 已暂停自动保活.*warning/)
   } finally {
     await dispose(view)
   }

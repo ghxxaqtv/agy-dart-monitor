@@ -15,13 +15,13 @@ Bring `Antigravity-agy-dart`'s live monitoring into **Orca's right sidebar** and
 将 `Antigravity-agy-dart` 的实时监控接入 **Orca 右侧边栏**与**底部状态栏**，两处均使用 `gauge` 图标。监控不监听端口，无运行时 npm 依赖，快照轮询在进程内运行。
 
 - **Bottom Status Bar / 底部状态栏**：Real-time context %, KV-cache warmth & TTL (`CTX 47% · Warm 7m`), pause/stall/burn alerts, and multi-line hover summary. Click to refresh immediately.
-- **Overview / 概览**：Context window progress bar, model profile, KV-cache temperature & countdown, hit rate, tail reprocess tokens, token/noise savings breakdown, context composition, and recent cache turns table.
+- **Overview / 概览**：Context window progress bar, model profile, KV-cache temperature & countdown, hit rate, tail reprocess tokens, short-gap cold-cliff guard status (`v1.10.3+`), token/noise savings breakdown, context composition, and recent cache turns table.
 - **Estimated Cost / 费用估算** — Expand the Overview section to see API-equivalent estimates for input, cache reads and writes, output (including thinking), cache savings and waste, and `agy-dart` plugin savings (1× uncached input to multi-turn cache replay range plus estimated cost without the plugin) for Conversation, App, and Global scopes. The status bar tooltip shows the estimated total and any savings. 展开概览中的「费用估算」可查看各范围的费用明细、插件节省估算区间与未装插件约花费参考，状态栏提示显示总估算费用及节省金额。
 - **Session Performance / 会话性能** — Reads local Antigravity conversation SQLite databases to show time to first token (TTFT), generation and end-to-end `tok/s`, turn duration, output and thinking token totals, and merges per-turn TTFT/speed/duration into Recent Cache Turns. 从本地会话 SQLite 读取首字延迟、英文单位词元速率与轮次耗时，并合并展示在「近期缓存轮次」中。
 - **Antigravity Quota / Antigravity 额度用量** — Shows five-hour and weekly balances and reset times. Opening the panel or pressing Refresh can run `agy -p /usage` in a separate process. The last successful result is cached for five minutes and remains visible if a refresh fails. 面板打开或手动刷新时按需查询额度，成功结果缓存五分钟。
 - **Sessions & Rescue / 会话与抢救**：Tracked sessions list, stall watchdog alerts (ack/clear), background safety-monitor burn alerts, and one-click Markdown **Handoff Brief** generation + Save As (`.md`).
 - **FTS5 Search / 全文检索**：Query `agy-dart`'s local SQLite FTS5 index and inspect indexed source chunks directly inside Orca.
-- **Controls & Doctor / 控制与诊断**：Live toggles for Protection Active/Paused, CLI Output Filter, Read Dedup, Read Cutoff presets (`host-45k` / `fast-32k` / `balanced-16k` / `strict-8k`), two-step confirmed Maintenance/Purge, and Doctor health report.
+- **Controls & Doctor / 控制与诊断**：Live toggles for Protection Active/Paused, CLI Output Filter, Read Dedup, Read Cutoff presets (`host-45k` / `fast-32k` / `balanced-16k` / `strict-8k`), lossless **Compact DB** (`v1.10.0+`), two-step confirmed Maintenance/Purge, and Doctor health & reclaimable storage report.
 - **Bilingual UI / 中英双语**：Automatically follows Orca's UI locale (`zh-CN` / `en`), overridable in plugin settings.
 
 ---
@@ -40,7 +40,7 @@ orca plugin install ghxxaqtv/agy-dart-monitor
 ## Prerequisites & Compatibility / 前置要求与兼容性
 
 - **Orca**: `>= 1.4.248` (desktop app, built-in Node with `node:sqlite`)
-- **Upstream Plugin**: [`zou172866/Antigravity-agy-dart`](https://github.com/zou172866/Antigravity-agy-dart) installed globally at `~/.gemini/config/plugins/agy-dart` (tested with **v1.9.4 / v1.9.x**; custom path configurable via `agyDartPluginPath` in Orca Settings).
+- **Upstream Plugin**: [`zou172866/Antigravity-agy-dart`](https://github.com/zou172866/Antigravity-agy-dart) installed globally at `~/.gemini/config/plugins/agy-dart` (tested with **v1.9.4 / v1.10.x**; custom path configurable via `agyDartPluginPath` in Orca Settings).
 
 > When you upgrade `Antigravity-agy-dart` locally, restart this plugin worker (`orca plugin restart <plugin-key>`) or restart Orca so the updated ESM module is loaded.
 

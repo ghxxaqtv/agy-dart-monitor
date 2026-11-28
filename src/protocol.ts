@@ -75,7 +75,10 @@ export type MonitorSnapshot = {
   conversationId: string
   protection: { active: boolean; cliFilter: boolean; readDedup: boolean; cutoffBytes: number }
   context: { tokens: number; windowTokens: number; percent: number; model: string }
-  cache: { warmth: CacheWarmth; estimatedExpireTs: number; hitRatePct: number; tailReprocessTokens: number }
+  cache: {
+    warmth: CacheWarmth; estimatedExpireTs: number; hitRatePct: number; tailReprocessTokens: number
+    shortGapColdCount: number; shortGapChurn: boolean; shortCliffSkipped: boolean
+  }
   performance: PerformanceSummary
   cost: CostSummary
   savings: {
@@ -123,6 +126,9 @@ export type DoctorResponse = {
   sqliteVersion: string
   dbSizeBytes: number
   walSizeBytes: number
+  reclaimableBytes: number
+  reclaimablePct: number
+  lastVacuumAt: string
   schemaVersion: string
   trackedFileReads: number
   totalEvents: number
@@ -141,7 +147,7 @@ declare module 'orca' {
     'monitor.search': { input: Target & { query: string; sourceId?: string }; output: SearchResponse }
     'monitor.sourceChunks': { input: { sourceId: string }; output: SourceChunksResponse }
     'monitor.handoff': { input: Target & { includeSafety?: boolean }; output: HandoffResponse }
-    'monitor.maintenance': { input: Target & { action: 'purge' | 'maintenance' }; output: ActionResponse }
+    'monitor.maintenance': { input: Target & { action: 'purge' | 'maintenance' | 'compact' }; output: ActionResponse }
     'monitor.watchdogAction': { input: Target & { action: string }; output: MonitorSnapshot }
     'monitor.doctor': { input: Record<string, never>; output: DoctorResponse }
   }

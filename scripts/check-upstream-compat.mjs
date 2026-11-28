@@ -2,7 +2,7 @@
 // Contract check verifying an installed or cloned Antigravity-agy-dart matches
 // the exports, routes, and SQLite sources schema used by agy-dart-monitor.
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -79,7 +79,10 @@ try {
     db.close()
   }
 
-  console.log(`OK: Upstream agy-dart contract verified (${REQUIRED_ROUTES.length} routes + sources schema).`)
+  const pkgVersion = existsSync(join(pluginDir, 'package.json'))
+    ? JSON.parse(readFileSync(join(pluginDir, 'package.json'), 'utf8')).version || 'unknown'
+    : 'unknown'
+  console.log(`OK: Upstream agy-dart v${pkgVersion} contract verified (${REQUIRED_ROUTES.length} routes + sources schema).`)
 } finally {
   try { mod?.stopWatchdogMonitor?.() } catch {}
   try { mod?.closeRuntimeStore?.() } catch {}

@@ -129,6 +129,9 @@ export function normalizeSnapshot({
   const saved = stats.keptOutBytes === undefined
     ? Math.max(0, num(stats.totalRawBytes) - num(stats.totalReturnedBytes)) : num(stats.keptOutBytes)
   const savedTokens = stats.tokensKeptOut === undefined ? Math.round(saved / 4) : num(stats.tokensKeptOut)
+  const shortGap = row(diag.shortGapColdSummary)
+  const keepalive = row(diag.ttlKeepalive)
+  const wdKeepalive = row(watchdog.ttlKeepalive)
   return {
     installed, pluginPath: snapshotText(pluginPath, 1024), ...(error ? { error: snapshotText(error, 500) } : {}),
     scope, requestedConversationId, conversationId, version: snapshotText(stats.version) || snapshotText(version),
@@ -142,7 +145,10 @@ export function normalizeSnapshot({
     cache: {
       warmth: cacheWarmth, estimatedExpireTs: expiry,
       hitRatePct: percent(num(diag.weightedHitRate) * 100),
-      tailReprocessTokens: num(row(diag.ttlKeepalive).tailReprocessTokens) || num(row(watchdog.ttlKeepalive).tailReprocessTokens)
+      tailReprocessTokens: num(keepalive.tailReprocessTokens) || num(wdKeepalive.tailReprocessTokens),
+      shortGapColdCount: num(shortGap.count),
+      shortGapChurn: shortGap.recentChurn === true,
+      shortCliffSkipped: Boolean(keepalive.shortCliffSkip || wdKeepalive.shortCliffSkip)
     },
     performance: { ...performance, recentTurns: performance.recentTurns.slice(-recentPerformanceLimit) },
     cost: computeCost(diag, scope, performance, savedTokens),
@@ -208,10 +214,15 @@ export function normalizeHandoff(data: Row): HandoffResponse {
 }
 
 export function normalizeDoctor(data: Row, pluginPath: string, version: string): DoctorResponse {
+  const health = row(data.storageHealth)
   return {
     status: text(data.status, 80) || 'Unknown', healthy: data.allOk === true,
     sqliteVersion: text(data.sqliteVersion, 48), schemaVersion: text(String(data.schemaVersion ?? ''), 48),
-    dbSizeBytes: num(data.dbSizeBytes), walSizeBytes: num(data.walSizeBytes), trackedFileReads: num(data.trackedFileReads),
-    totalEvents: num(data.totalEvents), dbPath: text(data.dbPath, 1024), pluginPath: text(pluginPath, 1024), version
+    dbSizeBytes: num(health.dbSizeBytes ?? data.dbSizeBytes), walSizeBytes: num(health.walSizeBytes ?? data.walSizeBytes),
+    reclaimableBytes: num(health.reclaimableBytes ?? data.reclaimableBytes),
+    reclaimablePct: percent(num(health.reclaimablePct ?? data.reclaimablePct)),
+    lastVacuumAt: text(health.lastVacuumAt ?? data.lastVacuumAt, 48),
+    trackedFileReads: num(data.trackedFileReads), totalEvents: num(data.totalEvents),
+    dbPath: text(data.dbPath, 1024), pluginPath: text(pluginPath, 1024), version
   }
 }

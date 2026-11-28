@@ -208,6 +208,18 @@ function refreshDoctor() {
   return run('doctor', async () => set(doctor, await plugin.request('monitor.doctor', {})))
 }
 
+function compactDb() {
+  set(confirm, null)
+  return run('compact', async () => {
+    const response = await plugin.request('monitor.maintenance', { scope: 'global', action: 'compact' })
+    if (!response.ok) throw new Error(response.error || l('Compaction failed.', '无损压缩失败。'))
+    set(doctor, await plugin.request('monitor.doctor', {}).catch(() => null))
+    set(notice, response.reclaimedBytes > 0
+      ? l('Compacted DB · reclaimed ' + bytes(response.reclaimedBytes) + '.', '无损压缩完成 · 回收 ' + bytes(response.reclaimedBytes) + '。')
+      : l('Database compacted.', '数据库无损压缩完成。'))
+  })
+}
+
 function cleanup(action: 'maintenance' | 'purge') {
   if (read(confirm) !== action) {
     set(confirm, action)
@@ -422,7 +434,14 @@ function Overview({ data }: { data: MonitorSnapshot }) {
           <KeyValue items={[
             { label: l('Model', '模型'), value: context.model || '—' },
             { label: l('Cache hit rate', '缓存命中率'), value: pct(cache.hitRatePct) },
-            { label: l('Tail reprocess tokens', '尾部重处理词元'), value: count(cache.tailReprocessTokens) }
+            { label: l('Tail reprocess tokens', '尾部重处理词元'), value: count(cache.tailReprocessTokens) },
+            ...(cache.shortGapColdCount > 0 || cache.shortGapChurn || cache.shortCliffSkipped ? [{
+              label: l('Short-gap cold cliff', '短间隔冷崖'),
+              value: count(cache.shortGapColdCount) + (cache.shortCliffSkipped
+                ? l(' · Auto-keepalive paused', ' · 已暂停自动保活')
+                : cache.shortGapChurn ? l(' · Recent churn', ' · 近期抖动') : ''),
+              tone: (cache.shortCliffSkipped || cache.shortGapChurn ? 'warning' : 'neutral') as 'warning' | 'neutral'
+            }] : [])
           ]} />
         </Stack>
       </Card>
@@ -590,6 +609,7 @@ function Controls({ data }: { data: MonitorSnapshot }) {
               : l('Maintenance prunes expired records across all sessions.', '维护会删除所有会话中的过期记录。')}</Text>
           </Callout>}
           <Row wrap gap="xs">
+            <Button variant="outline" disabled={disabled || Boolean(armed)} onPress={compactDb}>{l('Compact DB', '无损压缩')}</Button>
             <Button variant="outline" tone={armed === 'maintenance' ? 'warning' : 'neutral'} disabled={disabled || armed === 'purge'}
               onPress={() => cleanup('maintenance')}>{armed === 'maintenance' ? l('Confirm Maintenance', '确认维护') : l('Prune Expired Records', '删除过期记录')}</Button>
             <Button variant="outline" tone="danger" disabled={scopedDisabled || armed === 'maintenance'}
@@ -604,6 +624,7 @@ function Controls({ data }: { data: MonitorSnapshot }) {
             { label: l('Health', '健康状态'), value: diagnostic?.healthy ? l('Healthy', '健康') : diagnostic?.status || '—', tone: diagnostic ? diagnostic.healthy ? 'success' : 'warning' : 'neutral' },
             { label: l('SQLite version', 'SQLite 版本'), value: diagnostic?.sqliteVersion || '—' },
             { label: l('DB / WAL size', 'DB / WAL 大小'), value: diagnostic ? bytes(diagnostic.dbSizeBytes) + ' / ' + bytes(diagnostic.walSizeBytes) : '—' },
+            { label: l('Reclaimable space', '碎片可回收'), value: diagnostic ? bytes(diagnostic.reclaimableBytes) + ' (' + pct(diagnostic.reclaimablePct) + ')' : '—' },
             { label: l('Schema version', '架构版本'), value: diagnostic?.schemaVersion || '—' },
             { label: l('Tracked file reads', '跟踪的文件读取'), value: diagnostic ? count(diagnostic.trackedFileReads) : '—' },
             { label: l('Total events', '事件总数'), value: diagnostic ? count(diagnostic.totalEvents) : '—' },

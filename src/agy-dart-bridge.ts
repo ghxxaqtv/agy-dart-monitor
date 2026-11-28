@@ -1,7 +1,7 @@
 
 import { access, readFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { join, relative, resolve, isAbsolute } from 'node:path'
+import { homedir, tmpdir } from 'node:os'
+import { isAbsolute, join, parse, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { Scope } from './protocol'
 import { conversation, num, row, rows, text, type Row } from './normalize'
@@ -95,22 +95,45 @@ export function scopeOf(scope: unknown): Scope {
   return scope === 'app' || scope === 'global' ? scope : 'conversation'
 }
 
-export function sidecarTarget(scope: Scope, conversationId: string, cwd: string): Row {
+export function sidecarTarget(scope: Scope, conversationId: string, cwd: string, unbound = false): Row {
   return {
     scope: scope === 'global' ? 'lifetime' : scope,
-    ...(conversationId ? { conversationId, conversationConfirmed: true } : {}),
+    ...(conversationId ? { conversationId, conversationConfirmed: true }
+      : unbound && scope === 'conversation' ? { fromSidecarHost: true } : {}),
     ...(cwd ? { cwd } : {})
   }
+}
+
+export function supportsCompactDb(version: string): boolean {
+  const match = version.trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)/)
+  if (!match) return false
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  return major > 1 || (major === 1 && minor >= 10)
+}
+
+function isShallowRoot(dir: string): boolean {
+  const resolved = resolve(dir)
+  if (parse(resolved).root === resolved) return true
+  const norm = (value: string) => process.platform === 'win32' ? resolve(value).toLowerCase() : resolve(value)
+  const target = norm(resolved)
+  return target === norm(homedir()) || target === norm(tmpdir())
 }
 
 export function workspaceConversation(watchdog: Row, cwd: string): string {
   if (!cwd) return ''
   const current = row(watchdog.current)
   const sessions = [current, ...rows(watchdog.sessions, 40)]
+    .filter(s => s.isSubagent !== true && typeof s.cwd === 'string' && s.cwd.trim() !== '')
   for (const session of sessions) {
-    if (session.isSubagent === true || typeof session.cwd !== 'string' || !session.cwd) continue
-    const delta = relative(cwd, session.cwd)
+    const delta = relative(cwd, session.cwd as string)
     if (!delta || (!delta.startsWith('..') && !isAbsolute(delta))) return conversation(session.conversationId)
+  }
+  for (const session of sessions) {
+    const sessionCwd = session.cwd as string
+    if (isShallowRoot(sessionCwd)) continue
+    const up = relative(sessionCwd, cwd)
+    if (up && !up.startsWith('..') && !isAbsolute(up)) return conversation(session.conversationId)
   }
   return ''
 }
