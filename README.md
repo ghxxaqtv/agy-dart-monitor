@@ -54,7 +54,7 @@ This plugin uses Orca's `trusted-worker` profile so its local Node worker can im
 | `storage:own` | Plugin-private storage |
 | `settings:own` | Read `agyDartPluginPath`, `pollIntervalSec` (2–60s), and `locale` |
 
-No network requests are made by this plugin.
+No network requests or remote telemetry are made by this plugin — all monitoring data stays 100% local.
 
 ---
 
@@ -78,5 +78,5 @@ node scripts/check-upstream-compat.mjs
 
 ## Credits & License / 致谢与协议
 
-- Upstream telemetry engine & Antigravity plugin: **[zou172866/Antigravity-agy-dart](https://github.com/zou172866/Antigravity-agy-dart)** (MIT License)
+- Upstream local metrics & Antigravity plugin: **[zou172866/Antigravity-agy-dart](https://github.com/zou172866/Antigravity-agy-dart)** (MIT License)
 - Orca companion plugin: [MIT License](./LICENSE)
