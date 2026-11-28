@@ -1,9 +1,13 @@
 {
   "manifestVersion": 2,
   "id": "agy-dart-monitor",
-  "name": "agy-dart Monitor",
+  "name": "agy-dart Monitor for Orca",
   "version": "0.1.0",
-  "description": "Live Antigravity agy-dart context, KV cache, safety-monitor burn, and FTS5 monitoring in Orca.",
+  "description": "Unofficial Orca right-sidebar & status-bar monitor for Antigravity agy-dart: live context window, KV cache, token savings, safety-burn alerts, and FTS5 search.",
+  "license": "MIT",
+  "author": {
+    "name": "cqailab"
+  },
   "engines": {
     "orca": ">=1.4.248"
   },

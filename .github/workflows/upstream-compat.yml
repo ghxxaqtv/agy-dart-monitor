@@ -1,0 +1,33 @@
+name: Upstream agy-dart Compatibility Check
+
+on:
+  schedule:
+    # Weekly on Monday 02:00 UTC
+    - cron: '0 2 * * 1'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'scripts/check-upstream-compat.mjs'
+      - 'orca-plugin.json'
+
+jobs:
+  compat:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout agy-dart-monitor
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Clone latest upstream Antigravity-agy-dart
+        run: |
+          git clone --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git /tmp/agy-dart-upstream
+          node -e 'console.log("Upstream version:", JSON.parse(require("fs").readFileSync("/tmp/agy-dart-upstream/package.json","utf8")).version)'
+
+      - name: Verify upstream sidecar & SQLite contract
+        run: node scripts/check-upstream-compat.mjs /tmp/agy-dart-upstream

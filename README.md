@@ -1,28 +1,71 @@
+# agy-dart Monitor for Orca
 
-# agy-dart Monitor
+> **Unofficial companion plugin built specifically for [Orca](https://www.onorca.dev).**  
+> **专为 [Orca](https://www.onorca.dev) 打造的第三方伴侣插件。**
+>
+> Powered by and credited to the upstream Antigravity plugin **[zou172866/Antigravity-agy-dart](https://github.com/zou172866/Antigravity-agy-dart)** (MIT License).  
+> 本插件不含任何上游源码拷贝，仅在运行时直连你本机已安装的 [`zou172866/Antigravity-agy-dart`](https://github.com/zou172866/Antigravity-agy-dart) 数据与路由；核心省额度、缓存分析与安全审查逻辑均归功于原作者项目。
 
-Monitor Antigravity's context window, KV cache, token savings, safety reviews and stall watchdog in Orca's right sidebar. The bottom status badge summarizes cache and context health. Click it or run **agy-dart: Refresh Context Monitor** to refresh immediately.
+---
 
-Open **agy-dart Context** from the right activity bar. Use **Conversation**, **App session**, or **Global** to inspect telemetry, search FTS5 sources, generate a Markdown handoff, or manage protection. **Prune Expired Records** applies agy-dart's default retention across sessions. **Purge** applies to the displayed scope and requires a second click.
+## What It Does / 功能简介
 
-In Orca's plugin settings, leave `agyDartPluginPath` blank to discover `~/.gemini/config/plugins/agy-dart`. The poll interval defaults to five seconds. The panel follows Orca's locale by default and supports English and Simplified Chinese.
+Bring `Antigravity-agy-dart`'s live monitoring sidecar natively into **Orca's right sidebar** and **bottom status bar** — with zero open TCP ports, zero child processes, and zero runtime npm dependencies.
 
-## Implementation
+将 `Antigravity-agy-dart` 的实时监控能力原生接入 **Orca 右侧边栏**与**底部状态栏**（零端口监听、零额外子进程、零运行时 npm 依赖）：
 
-The trusted worker imports the installed sidecar and registers its routes in-process. Its polling, workspace and agent events, and refresh command feed the native components panel and status bar. It bounds the data sent to the panel. Indexed-source browsing uses a read-only, parameterized query against the DB path returned by the sidecar's doctor route. The upstream sidecar can write its normal SQLite bookkeeping during a refresh. Panel actions use the same agy-dart protection and maintenance settings as the upstream dashboard.
+- **Bottom Status Bar / 底部状态栏**：Real-time context %, KV-cache warmth & TTL (`CTX 47% · Warm 7m`), pause/stall/burn alerts, and multi-line hover summary. Click to refresh immediately.
+- **Overview / 概览**：Context window progress bar, model profile, KV-cache temperature & countdown, hit rate, tail reprocess tokens, token/noise savings breakdown, context composition, and recent cache turns table.
+- **Sessions & Rescue / 会话与抢救**：Tracked sessions list, stall watchdog alerts (ack/clear), background safety-monitor burn alerts, and one-click Markdown **Handoff Brief** generation + Save As (`.md`).
+- **FTS5 Search / 全文检索**：Query `agy-dart`'s local SQLite FTS5 index and inspect indexed source chunks directly inside Orca.
+- **Controls & Doctor / 控制与诊断**：Live toggles for Protection Active/Paused, CLI Output Filter, Read Dedup, Read Cutoff presets (`host-45k` / `fast-32k` / `balanced-16k` / `strict-8k`), two-step confirmed Maintenance/Purge, and Doctor health report.
+- **Bilingual UI / 中英双语**：Automatically follows Orca's UI locale (`zh-CN` / `en`), overridable in plugin settings.
 
-The worker has no npm runtime dependencies. Orca transpiles the plugin from source. Node's built-in SQLite is required.
+---
 
-## Verify locally
+## Prerequisites & Compatibility / 前置要求与兼容性
+
+- **Orca**: `>= 1.4.248` (desktop app, built-in Node with `node:sqlite`)
+- **Upstream Plugin**: [`zou172866/Antigravity-agy-dart`](https://github.com/zou172866/Antigravity-agy-dart) installed globally at `~/.gemini/config/plugins/agy-dart` (tested with **v1.9.4 / v1.9.x**; custom path configurable via `agyDartPluginPath` in Orca Settings).
+
+> When you upgrade `Antigravity-agy-dart` locally, restart this plugin worker (`orca plugin restart <plugin-key>`) or restart Orca so the updated ESM module is loaded.
+
+---
+
+## Permissions / 权限说明
+
+This plugin uses Orca's `trusted-worker` profile so its local Node worker can import your locally installed `agy-dart` sidecar routes in-process without opening any network port:
+
+| Capability | Purpose |
+| :--- | :--- |
+| `workspace:read` | Detect focused workspace path and refresh on workspace switches |
+| `agent:read` | Bind to the active Antigravity conversation and refresh on status changes |
+| `storage:own` | Plugin-private storage |
+| `settings:own` | Read `agyDartPluginPath`, `pollIntervalSec` (2–60s), and `locale` |
+
+No network requests are made by this plugin.
+
+---
+
+## Local Verification / 本地校验
 
 ```powershell
+# Optional type check (no runtime dependencies required)
 npm install --no-save --package-lock=false typescript@5.9.3 @types/node@24
 npx tsc -p .
+
+# Orca official checks
 orca plugin validate . --json
 orca plugin test . --json
 orca plugin check . --json
+
+# Check contract compatibility against local agy-dart
+node scripts/check-upstream-compat.mjs
 ```
 
-The unit tests use mock hosts and routes. The live panel check uses the installed sidecar with a temporary SQLite backup and redirects its safety state to the same temporary directory. It also checks missing-installation and English and Chinese scenarios.
+---
 
-For an interactive preview, run `orca plugin dev watch .` in a terminal on this machine. This enables the trusted worker and uses the real agy-dart store.
+## Credits & License / 致谢与协议
+
+- Upstream telemetry engine & Antigravity plugin: **[zou172866/Antigravity-agy-dart](https://github.com/zou172866/Antigravity-agy-dart)** (MIT License)
+- Orca companion plugin: [MIT License](./LICENSE)
