@@ -3,11 +3,14 @@
   "id": "agy-dart-monitor",
   "name": "agy-dart Monitor for Orca",
   "version": "0.1.0",
-  "description": "Unofficial Orca right-sidebar & status-bar monitor for Antigravity agy-dart: live context window, KV cache, token savings, safety-burn alerts, and FTS5 search.",
+  "description": "Unofficial Orca sidebar & status-bar monitor for Antigravity agy-dart (by zou172866): live context window, KV cache, token savings, safety alerts & FTS5 search.",
   "license": "MIT",
   "author": {
-    "name": "cqailab"
+    "name": "ghxxaqtv",
+    "url": "https://github.com/ghxxaqtv"
   },
+  "repository": "https://github.com/ghxxaqtv/agy-dart-monitor",
+  "homepage": "https://github.com/ghxxaqtv/agy-dart-monitor",
   "engines": {
     "orca": ">=1.4.248"
   },

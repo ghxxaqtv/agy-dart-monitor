@@ -1,6 +1,12 @@
 MIT License
 
-Copyright (c) 2026 cqailab
+Copyright (c) 2026 ghxxaqtv
+
+Note: This project is an independent, unofficial Orca companion plugin built to
+connect to the upstream Antigravity plugin `zou172866/Antigravity-agy-dart`
+(https://github.com/zou172866/Antigravity-agy-dart, MIT License). All credit for
+the underlying Antigravity telemetry, cache analysis, safety audit, and FTS5
+engine belongs to its original author @zou172866.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

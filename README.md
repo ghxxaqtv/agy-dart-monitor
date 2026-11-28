@@ -23,6 +23,17 @@ Bring `Antigravity-agy-dart`'s live monitoring sidecar natively into **Orca's ri
 
 ---
 
+## Install in Orca / 在 Orca 中安装
+
+1. First install the upstream Antigravity plugin **[zou172866/Antigravity-agy-dart](https://github.com/zou172866/Antigravity-agy-dart)** (by [@zou172866](https://github.com/zou172866)).
+2. Install this Orca companion plugin:
+
+```powershell
+orca plugin install ghxxaqtv/agy-dart-monitor
+```
+
+---
+
 ## Prerequisites & Compatibility / 前置要求与兼容性
 
 - **Orca**: `>= 1.4.248` (desktop app, built-in Node with `node:sqlite`)
