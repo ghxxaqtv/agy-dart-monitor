@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { computeCost, currencyMode, formatMoney } from './cost'
+import { computeCost, currencyMode, formatMoney, formatMoneyRange } from './cost'
 import { DEFAULT_USD_TO_CNY, fallbackExchangeRate, readExchangeRate, storedExchangeRate } from './exchange-rate'
 import { emptyCost, emptyPerformance } from './normalize'
 
@@ -97,6 +97,31 @@ test('formats USD and CNY amounts and recognizes supported display modes', () =>
   assert.equal(formatMoney(.0024, 'USD', 7.2), '$0.0024')
   assert.equal(formatMoney(.001, 'CNY', 7.2), '¥0.0072')
   assert.equal(formatMoney(-.02, 'both', 7.2), '-$0.02 · -¥0.14')
+  assert.equal(formatMoneyRange(.27, .67, 'both', 7.2), '$0.27–$0.67 · ¥1.94–¥4.82')
+  assert.equal(formatMoneyRange(.27, .67, 'USD', 7.2), '$0.27–$0.67')
+  assert.equal(formatMoneyRange(.27, .67, 'CNY', 7.2), '¥1.94–¥4.82')
+  assert.equal(formatMoneyRange(.27, .27, 'both', 7.2), '$0.27 · ¥1.94')
+  assert.equal(formatMoneyRange(.421, .424, 'USD', 7.2), '$0.42')
+})
+
+test('estimates plugin savings from single uncached ingest to capped multi-turn cache replay', () => {
+  const cost = computeCost({
+    currentModel: 'Gemini 4 Neon (High)', uncachedInputTokensTotal: 337_618, cachedTokensTotal: 10_188_400
+  }, 'conversation', emptyPerformance, 88_969)
+  assert.equal(cost.pluginSavedTokens, 88_969)
+  near(cost.pluginSavedLowUsd, 88_969 * 3 / 1e6)
+  near(cost.pluginSavedHighUsd, cost.pluginSavedLowUsd * (1 + (10_188_400 / 337_618) * .05))
+  const singleTurn = computeCost({ currentModel: 'claude-sonnet', uncachedInputTokensTotal: 10_000 },
+    'conversation', emptyPerformance, 50_000)
+  near(singleTurn.pluginSavedLowUsd, .15)
+  near(singleTurn.pluginSavedHighUsd, .15)
+  const capped = computeCost({ currentModel: 'claude-sonnet', uncachedInputTokensTotal: 100, cachedTokensTotal: 100_000 },
+    'conversation', emptyPerformance, 100_000)
+  near(capped.pluginSavedLowUsd, .3)
+  near(capped.pluginSavedHighUsd, .3 * (1 + 40 * .1))
+  const idle = computeCost({}, 'conversation', emptyPerformance, 6000)
+  assert.equal(idle.available, false)
+  assert.equal(idle.pluginSavedTokens, 6000)
 })
 
 test('validates stored rates and tries primary then backup with isolated fetch stubs', async () => {

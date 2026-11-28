@@ -33,7 +33,7 @@ const snapshot: MonitorSnapshot = {
     currentModel: 'claude-sonnet', uncachedInputTokensTotal: 100_000, cachedTokensTotal: 200_000,
     cacheCreationTokensTotal: 10_000, outputTokensTotal: 1500, thinkingTokensTotal: 500,
     estimatedSavedUsd: .5, estimatedWastedUsd: .01, estimatedCostSavingsPct: 54
-  }, 'conversation', emptyPerformance),
+  }, 'conversation', emptyPerformance, 2048),
   performance: {
     available: true, turns: 2, latest: performanceTurn, recentTurns: [performanceTurn], avgTtftMs: 7100,
     p50TtftMs: 7100, avgGenTokensPerSec: 165.2, avgEffectiveTokensPerSec: 95, avgTurnMs: 15_500,
@@ -353,6 +353,9 @@ test('shows collapsed cost totals, expands the breakdown and switches currencies
     assert.match(tree, /Cache write.*\$0\.04 · ¥0\.30 · 10,000/)
     assert.match(tree, /Output \/ Thinking.*\$0\.02 · ¥0\.18 · 1,500 \(500 thinking\)/)
     assert.match(tree, /Saved by cache.*\$0\.50 · ¥4\.00 · 54%.*success/)
+    assert.match(tree, /Saved by plugin.*~\$0\.0061–\$0\.0073 · ¥0\.05–¥0\.06 · 2,048.*success/)
+    assert.match(tree, /Est\. without plugin.*~\$0\.43 · ¥3\.41–¥3\.42/)
+    assert.match(tree, /Plugin savings range: 1× uncached input to multi-turn cache replay\./)
     assert.match(tree, /Cache bust waste.*\$0\.01 · ¥0\.08.*warning/)
     assert.match(tree, /Reference API pricing.*\$3.*\/ \$15 per 1M/)
     assert.ok(view.findAll({ type: 'RelativeTime' }).some(el => el.props.at === fetchedAt))
@@ -366,8 +369,9 @@ test('shows collapsed cost totals, expands the breakdown and switches currencies
       assert.equal(JSON.stringify(view.tree()).includes('1 USD = 8 CNY'), mode !== 'USD')
     }
     await view.post('monitor.updated', { ...snapshot, cost: { ...snapshot.cost, cacheWriteTokens: 0,
-      cacheWriteUsd: 0, wastedUsd: 0, pricingBasis: 'estimated' } })
-    assert.equal(/Cache write|Cache bust waste/.test(JSON.stringify(view.tree())), false)
+      cacheWriteUsd: 0, wastedUsd: 0, pluginSavedTokens: 0, pluginSavedLowUsd: 0, pluginSavedHighUsd: 0, pricingBasis: 'estimated' } })
+    assert.equal(/Cache write|Cache bust waste|Est\. without plugin/.test(JSON.stringify(view.tree())), false)
+    assert.match(JSON.stringify(view.tree()), /Saved by plugin.*—/)
     assert.match(JSON.stringify(view.tree()), /blended estimate/)
     await view.post('monitor.updated', { ...snapshot, cost: emptyCost })
     assert.equal(view.find(section)?.props.description, '—')
@@ -388,7 +392,7 @@ test('localizes the cost details and empty state with fallback FX', async () => 
     await view.toggle(section)
     const tree = JSON.stringify(view.tree())
     for (const label of ['总估算费用', '未缓存输入', '缓存读取', '缓存写入', '输出 / 推理', '含推理 500', '缓存节省',
-      '缓存失效浪费', '参考 API 定价', '1 USD = 7.2 CNY', '备用汇率']) {
+      '插件节省', '未装插件约花费', '插件节省口径', '缓存失效浪费', '参考 API 定价', '1 USD = 7.2 CNY', '备用汇率']) {
       assert.ok(tree.includes(label), label)
     }
     await view.post('monitor.updated', { ...snapshot, cost: emptyCost })

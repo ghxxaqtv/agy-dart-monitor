@@ -38,7 +38,8 @@ const discount = (value: unknown) => {
 const tokens = (value: unknown) => nonnegative(typeof value === 'string' ? Number(value) : value) ?? 0
 
 export function computeCost(
-  diag: Record<string, unknown>, scope: Scope, performance: Pick<PerformanceSummary, 'totalOutputTokens' | 'totalThinkingTokens'>
+  diag: Record<string, unknown>, scope: Scope, performance: Pick<PerformanceSummary, 'totalOutputTokens' | 'totalThinkingTokens'>,
+  savedTokens = 0
 ): CostSummary {
   const profile = diag.modelProfile && typeof diag.modelProfile === 'object'
     ? diag.modelProfile as Record<string, unknown> : {}
@@ -88,11 +89,18 @@ export function computeCost(
   const thinkingTokens = tokens(diag.thinkingTokensTotal) || (scope === 'conversation' ? performance.totalThinkingTokens : 0)
   const outputUsd = outputTokens * outputPer1M / million
   const totalUsd = inputTotalUsd + outputUsd
+  const pluginSavedTokens = tokens(savedTokens)
+  const freshInputTokens = uncachedInputTokens + cacheWriteTokens
+  const replayTurns = freshInputTokens > 0 && cacheReadTokens > 0
+    ? Math.min(cacheReadTokens / freshInputTokens, 40) : 0
+  const pluginSavedLowUsd = pluginSavedTokens * inputRate
+  const pluginSavedHighUsd = pluginSavedLowUsd * (1 + replayTurns * (1 - cacheDiscountRate))
   return {
     available: totalInputAll + outputTokens > 0 || totalUsd > 0 || savedUsd > 0 || wastedUsd > 0,
     uncachedInputTokens, cacheReadTokens, cacheWriteTokens, outputTokens, thinkingTokens,
     uncachedInputUsd: split(uncached), cacheReadUsd: split(read), cacheWriteUsd: split(write),
-    inputTotalUsd, outputUsd, totalUsd, savedUsd, savedPct, wastedUsd, inputPer1M, outputPer1M, pricingBasis
+    inputTotalUsd, outputUsd, totalUsd, savedUsd, savedPct, wastedUsd,
+    pluginSavedTokens, pluginSavedLowUsd, pluginSavedHighUsd, inputPer1M, outputPer1M, pricingBasis
   }
 }
 
@@ -109,8 +117,20 @@ function amount(value: number, symbol: string): string {
   return (value < 0 && !zero ? '-' : '') + symbol + (zero ? '0.00' : text)
 }
 
+function range(low: number, high: number, symbol: string): string {
+  const a = amount(low, symbol)
+  const b = amount(Math.max(low, high), symbol)
+  return a === b ? a : a + '–' + b
+}
+
 export function formatMoney(usd: number, mode: CurrencyMode, usdToCny: number): string {
   if (mode === 'USD') return amount(usd, '$')
   const cny = amount(usd * usdToCny, '¥')
   return mode === 'CNY' ? cny : amount(usd, '$') + ' · ' + cny
+}
+
+export function formatMoneyRange(lowUsd: number, highUsd: number, mode: CurrencyMode, usdToCny: number): string {
+  if (mode === 'USD') return range(lowUsd, highUsd, '$')
+  const cny = range(lowUsd * usdToCny, highUsd * usdToCny, '¥')
+  return mode === 'CNY' ? cny : range(lowUsd, highUsd, '$') + ' · ' + cny
 }

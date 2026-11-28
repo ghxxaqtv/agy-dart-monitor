@@ -14,6 +14,7 @@ export type CostSummary = {
   uncachedInputUsd: number; cacheReadUsd: number; cacheWriteUsd: number
   inputTotalUsd: number; outputUsd: number; totalUsd: number
   savedUsd: number; savedPct: number; wastedUsd: number
+  pluginSavedTokens: number; pluginSavedLowUsd: number; pluginSavedHighUsd: number
   inputPer1M: number; outputPer1M: number
   pricingBasis: 'model' | 'estimated' | 'fallback'
 }

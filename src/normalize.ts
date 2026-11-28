@@ -128,6 +128,7 @@ export function normalizeSnapshot({
 
   const saved = stats.keptOutBytes === undefined
     ? Math.max(0, num(stats.totalRawBytes) - num(stats.totalReturnedBytes)) : num(stats.keptOutBytes)
+  const savedTokens = stats.tokensKeptOut === undefined ? Math.round(saved / 4) : num(stats.tokensKeptOut)
   return {
     installed, pluginPath: snapshotText(pluginPath, 1024), ...(error ? { error: snapshotText(error, 500) } : {}),
     scope, requestedConversationId, conversationId, version: snapshotText(stats.version) || snapshotText(version),
@@ -144,10 +145,10 @@ export function normalizeSnapshot({
       tailReprocessTokens: num(row(diag.ttlKeepalive).tailReprocessTokens) || num(row(watchdog.ttlKeepalive).tailReprocessTokens)
     },
     performance: { ...performance, recentTurns: performance.recentTurns.slice(-recentPerformanceLimit) },
-    cost: computeCost(diag, scope, performance),
+    cost: computeCost(diag, scope, performance, savedTokens),
     savings: {
       bytes: saved,
-      tokens: stats.tokensKeptOut === undefined ? Math.round(saved / 4) : num(stats.tokensKeptOut),
+      tokens: savedTokens,
       percent: percent(stats.savingsPercent === undefined ? contextPercent(saved, num(stats.totalRawBytes)) : num(stats.savingsPercent)),
       cliFilterBytes: num(breakdown.cliFilterSavedBytes), readDedupBytes: num(breakdown.dedupSavedBytes),
       fastToolsBytes: num(breakdown.fastToolSavedBytes), interceptions: num(breakdown.interceptions),

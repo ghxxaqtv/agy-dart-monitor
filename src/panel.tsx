@@ -4,7 +4,7 @@ import {
   Input, KeyValue, List, ListItem, Progress, RelativeTime, Row, Select, Spinner, Stack, Switch,
   Tab, Table, Tabs, Text, env, files, plugin, read, set, settings, type PanelContext, type Tone
 } from 'orca'
-import { currencyMode, formatMoney } from './cost'
+import { currencyMode, formatMoney, formatMoneyRange } from './cost'
 import { DEFAULT_USD_TO_CNY } from './exchange-rate'
 import type {
   AntigravityQuota, CacheWarmth, CostSummary, CurrencyMode, DoctorResponse, ExchangeRate, HandoffResponse, MonitorSnapshot, Scope, SearchResponse,
@@ -320,6 +320,7 @@ function EstimatedCost({ cost }: { cost: CostSummary }) {
   const fx = read(exchangeRate)
   const usdToCny = fx?.usdToCny ?? DEFAULT_USD_TO_CNY
   const money = (usd: number) => formatMoney(usd, mode, usdToCny)
+  const moneyRange = (low: number, high: number) => formatMoneyRange(low, high, mode, usdToCny)
   const usage = (usd: number, tokens: number) => money(usd) + ' · ' + count(tokens)
   const total = cost.available ? '~' + money(cost.totalUsd) : '—'
   const thinking = cost.thinkingTokens > 0
@@ -339,6 +340,12 @@ function EstimatedCost({ cost }: { cost: CostSummary }) {
           { label: l('Output / Thinking', '输出 / 推理'), value: usage(cost.outputUsd, cost.outputTokens) + thinking },
           { label: l('Saved by cache', '缓存节省'), value: money(cost.savedUsd) + ' · ' + pct(cost.savedPct),
             tone: cost.savedUsd > 0 ? 'success' : 'neutral' },
+          { label: l('Saved by plugin', '插件节省'),
+            value: cost.pluginSavedTokens > 0
+              ? '~' + moneyRange(cost.pluginSavedLowUsd, cost.pluginSavedHighUsd) + ' · ' + count(cost.pluginSavedTokens) : '—',
+            tone: cost.pluginSavedLowUsd > 0 ? 'success' : 'neutral' },
+          ...(cost.pluginSavedTokens > 0 ? [{ label: l('Est. without plugin', '未装插件约花费'),
+            value: '~' + moneyRange(cost.totalUsd + cost.pluginSavedLowUsd, cost.totalUsd + cost.pluginSavedHighUsd) }] : []),
           ...(cost.wastedUsd > 0
             ? [{ label: l('Cache bust waste', '缓存失效浪费'), value: money(cost.wastedUsd), tone: 'warning' as const }] : [])
         ]} />
@@ -346,6 +353,9 @@ function EstimatedCost({ cost }: { cost: CostSummary }) {
           {l('Reference API pricing', '参考 API 定价') + ' · ' + price(cost.inputPer1M) + ' / ' +
             price(cost.outputPer1M) + l(' per 1M', ' / 百万词元') + basis}
         </Text>
+        {cost.pluginSavedTokens > 0 && <Text size="xs" muted>
+          {l('Plugin savings range: 1× uncached input to multi-turn cache replay.', '插件节省口径：首次未缓存输入（下限）~ 按当前缓存复用率估算的多轮节省（上限）。')}
+        </Text>}
         {mode !== 'USD' && <Text size="xs" muted>{'1 USD = ' + usdToCny + ' CNY · '}
           {fx?.fetchedAt ? <RelativeTime at={fx.fetchedAt} /> : l('Fallback rate', '备用汇率')}
         </Text>}
