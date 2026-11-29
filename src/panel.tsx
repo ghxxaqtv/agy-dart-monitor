@@ -8,7 +8,7 @@ import { currencyMode, formatMoney, formatMoneyRange } from './cost'
 import { DEFAULT_USD_TO_CNY } from './exchange-rate'
 import type {
   AntigravityQuota, CacheWarmth, CostSummary, CurrencyMode, DoctorResponse, ExchangeRate, HandoffResponse, MonitorSnapshot, Scope, SearchResponse,
-  SourceChunksResponse, Toggle
+  SourceChunksResponse, Toggle, UpstreamVersionInfo
 } from './protocol'
 
 const state = atom<MonitorSnapshot | null>(null)
@@ -17,8 +17,12 @@ const selected = atom('')
 const automaticOption = '@auto'
 const tab = atom('overview')
 const locale = atom('auto')
-const currency = atom<CurrencyMode>('both')
+const currency = atom<CurrencyMode>('USD')
 const exchangeRate = atom<ExchangeRate | null>(null)
+const versionInfo = atom<UpstreamVersionInfo | null>(null)
+const versionBusy = atom(false)
+const updatingUpstream = atom(false)
+const updatedVersion = atom('')
 const busy = atom('')
 const quota = atom<AntigravityQuota | null>(null)
 const quotaBusy = atom(false)
@@ -89,8 +93,10 @@ const refresh = async (forceRefresh = false) => {
   updateSnapshot(await plugin.request('monitor.snapshot', { ...target(), forceRefresh }))
 }
 
+const errorMessage = (cause: unknown) => cause instanceof Error ? cause.message : String(cause)
+
 function showError(cause: unknown): void {
-  set(error, cause instanceof Error ? cause.message : String(cause))
+  set(error, errorMessage(cause))
 }
 
 async function run(name: string, action: () => Promise<void>): Promise<void> {
@@ -147,6 +153,76 @@ export function setup(ctx: PanelContext): void {
     if (!ctx.signal.aborted) updateSnapshot(next)
   })
   void refreshQuota(false, ctx.signal)
+  void checkVersion('auto', false, ctx.signal)
+}
+
+async function setCurrencyMode(next: CurrencyMode) {
+  set(currency, next)
+  await settings.set('currency', next).catch(() => {})
+  if (next === 'CNY' && !read(exchangeRate)) {
+    const fx = await plugin.request('monitor.exchangeRate', { forceRefresh: false }, { timeoutMs: 15_000 }).catch(() => null)
+    if (fx) set(exchangeRate, fx)
+  }
+}
+
+async function checkVersion(mode: 'auto' | 'manual', fresh = false, signal?: AbortSignal) {
+  if (read(versionBusy)) return
+  set(versionBusy, true)
+  try {
+    const info = await plugin.request('monitor.checkVersion', { mode, fresh }, { signal, timeoutMs: 15_000 })
+    if (!signal?.aborted) set(versionInfo, info)
+  } catch (err) {
+    if (!signal?.aborted && mode === 'manual') {
+      set(versionInfo, {
+        status: 'error', currentVersion: read(state)?.version || '', latestVersion: '', releaseTag: '',
+        releaseUrl: '', publishedAt: '', hasVerifiedAsset: false, reason: '', error: errorMessage(err)
+      })
+    }
+  } finally {
+    if (!signal?.aborted) set(versionBusy, false)
+  }
+}
+
+function toggleAutoUpdate(enabled: boolean) {
+  return run('autoUpdate', async () => {
+    const updated = await plugin.request('monitor.setAutoUpdate', { enabled })
+    const current = read(state)
+    if (current) set(state, { ...current, autoUpdate: updated })
+    set(notice, enabled ? l('Auto-update enabled for agy-dart.', '已开启 agy-dart 自动更新。')
+      : l('Auto-update disabled for agy-dart.', '已关闭 agy-dart 自动更新。'))
+  })
+}
+
+function dismissAutoUpdateNotice() {
+  return run('autoUpdate', async () => {
+    const updated = await plugin.request('monitor.setAutoUpdate', { dismissNotice: true })
+    const current = read(state)
+    if (current) set(state, { ...current, autoUpdate: updated })
+  })
+}
+
+async function updateUpstream(targetVersion: string) {
+  if (read(updatingUpstream) || !targetVersion) return
+  set(updatingUpstream, true)
+  set(error, '')
+  set(notice, '')
+  try {
+    const res = await plugin.request('monitor.updateUpstream', { version: targetVersion }, { timeoutMs: 60_000 })
+    if (!res.ok) throw new Error(res.error || l('Upstream update failed.', '上游插件更新失败。'))
+    const installedVer = res.version || targetVersion
+    set(updatedVersion, installedVer)
+    set(versionInfo, {
+      status: 'current', currentVersion: installedVer, latestVersion: installedVer,
+      releaseTag: res.releaseTag || 'v' + installedVer, releaseUrl: res.releaseUrl,
+      publishedAt: '', hasVerifiedAsset: false, reason: '', error: ''
+    })
+    set(doctor, null)
+    await refresh(true)
+  } catch (err) {
+    set(error, errorMessage(err))
+  } finally {
+    set(updatingUpstream, false)
+  }
 }
 
 function selectTarget(nextScope: Scope, id = '') {
@@ -236,6 +312,54 @@ function cleanup(action: 'maintenance' | 'purge') {
     set(notice, action === 'purge' ? l('Purge complete.', '清理完成。') :
       l(count(response.deleted) + ' expired records removed.', '已删除 ' + count(response.deleted) + ' 条过期记录。'))
   })
+}
+
+function versionErrorText(info: UpstreamVersionInfo): string {
+  if (info.reason === 'rateLimit') return l('GitHub API rate limit reached; try again later.', 'GitHub API 触发限流，请稍后再试。')
+  if (info.reason === 'timeout') return l('Update check timed out.', '检查更新超时。')
+  if (info.reason === 'network') return l('Network error while checking updates.', '检查更新时网络异常。')
+  return info.error || info.reason || l('Unable to check for updates.', '无法检查更新。')
+}
+
+function UpdateBanners({ data }: { data: MonitorSnapshot }) {
+  const info = read(versionInfo)
+  const updating = read(updatingUpstream)
+  const justUpdated = read(updatedVersion)
+  const autoNotice = data.autoUpdate.notice
+  const busyNow = Boolean(read(busy)) || updating
+  return (
+    <>
+      {justUpdated && (
+        <Callout tone="success" title={l('agy-dart updated to v' + justUpdated, 'agy-dart 已更新至 v' + justUpdated)}>
+          <Stack gap="xs">
+            <Text>{l('Restart this plugin or Orca to load the new agy-dart module.', '重启本插件或 Orca 后即可加载新版 agy-dart 模块。')}</Text>
+            <Button size="sm" variant="ghost" onPress={() => set(updatedVersion, '')}>{l('Dismiss', '关闭')}</Button>
+          </Stack>
+        </Callout>
+      )}
+      {!justUpdated && autoNotice && (
+        <Callout tone="success" title={l('agy-dart auto-updated', 'agy-dart 已自动更新')}>
+          <Stack gap="xs">
+            <Text>{(autoNotice.previousVersion ? 'v' + autoNotice.previousVersion.replace(/^v/, '') + ' → ' : '') +
+              'v' + autoNotice.version.replace(/^v/, '') + l(' installed. Restart this plugin or Orca if needed.', ' 已安装。如需加载新模块请重启本插件或 Orca。')}</Text>
+            <Button size="sm" variant="ghost" disabled={busyNow} onPress={dismissAutoUpdateNotice}>{l('Dismiss', '关闭')}</Button>
+          </Stack>
+        </Callout>
+      )}
+      {info?.status === 'update' && info.latestVersion && info.latestVersion !== justUpdated && (
+        <Callout tone="accent" title={l('agy-dart update available', '发现 agy-dart 新版本')}>
+          <Stack gap="xs">
+            <Text>{'v' + (info.currentVersion || data.version).replace(/^v/, '') + ' → v' + info.latestVersion.replace(/^v/, '')}</Text>
+            <Row wrap gap="xs">
+              <Button size="sm" disabled={busyNow} onPress={() => void updateUpstream(info.latestVersion)}>
+                {updating ? l('Updating…', '更新中…') : l('Update to v' + info.latestVersion, '更新至 v' + info.latestVersion)}
+              </Button>
+            </Row>
+          </Stack>
+        </Callout>
+      )}
+    </>
+  )
 }
 
 function Alerts({ data }: { data: MonitorSnapshot }) {
@@ -343,6 +467,13 @@ function EstimatedCost({ cost }: { cost: CostSummary }) {
   return (
     <Collapsible title={l('Estimated Cost', '费用估算')} description={total} defaultOpen={false}>
       {cost.available ? <Stack gap="xs">
+        <Row gap="xs" wrap align="center" justify="between">
+          <Text size="xs" muted>{l('Currency', '显示币种')}</Text>
+          <Row gap="xs">
+            <Button size="sm" variant={mode === 'USD' ? undefined : 'outline'} onPress={() => void setCurrencyMode('USD')}>USD ($)</Button>
+            <Button size="sm" variant={mode === 'CNY' ? undefined : 'outline'} onPress={() => void setCurrencyMode('CNY')}>CNY (¥)</Button>
+          </Row>
+        </Row>
         <KeyValue items={[
           { label: l('Total estimated cost', '总估算费用'), value: total },
           { label: l('Uncached input', '未缓存输入'), value: usage(cost.uncachedInputUsd, cost.uncachedInputTokens) },
@@ -618,6 +749,45 @@ function Controls({ data }: { data: MonitorSnapshot }) {
           </Row>
         </Stack>
       </Card>
+      <Card title={l('agy-dart Updates', '上游插件更新')}>
+        <Stack gap="xs">
+          <Switch label={l('Auto-update agy-dart', '自动更新 agy-dart')} checked={data.autoUpdate.enabled}
+            disabled={disabled || read(updatingUpstream)} onChange={toggleAutoUpdate} />
+          <KeyValue items={[
+            { label: l('Installed version', '当前版本'), value: data.version ? 'v' + data.version.replace(/^v/, '') : '—' },
+            {
+              label: l('Update status', '更新状态'),
+              value: (() => {
+                const info = read(versionInfo)
+                if (read(updatingUpstream)) return l('Updating…', '正在更新…')
+                if (read(versionBusy)) return l('Checking…', '检查中…')
+                if (!info || info.status === 'idle') return l('Not checked yet', '尚未检查')
+                if (info.status === 'update' && info.latestVersion) return l('v' + info.latestVersion + ' available', '可更新至 v' + info.latestVersion)
+                if (info.status === 'current') return l('Up to date', '已是最新')
+                return versionErrorText(info)
+              })(),
+              tone: (() => {
+                const info = read(versionInfo)
+                if (info?.status === 'update') return 'warning' as const
+                if (info?.status === 'current') return 'success' as const
+                return 'neutral' as const
+              })()
+            }
+          ]} />
+          <Row wrap gap="xs">
+            <Button size="sm" variant="outline" icon="refresh" disabled={disabled || read(versionBusy) || read(updatingUpstream)}
+              onPress={() => void checkVersion('manual', true)}>
+              {read(versionBusy) ? l('Checking…', '检查中…') : l('Check for Updates', '检查更新')}
+            </Button>
+            {read(versionInfo)?.status === 'update' && read(versionInfo)?.latestVersion && (
+              <Button size="sm" disabled={disabled || read(versionBusy) || read(updatingUpstream)}
+                onPress={() => void updateUpstream(read(versionInfo)!.latestVersion)}>
+                {read(updatingUpstream) ? l('Updating…', '更新中…') : l('Update to v' + read(versionInfo)!.latestVersion, '更新至 v' + read(versionInfo)!.latestVersion)}
+              </Button>
+            )}
+          </Row>
+        </Stack>
+      </Card>
       <Card title={l('Doctor & Health', '诊断与健康状态')}>
         <Stack gap="xs">
           <KeyValue items={[
@@ -693,6 +863,7 @@ export default function Panel() {
       {data?.installed && data.error && <EmptyState icon="error" title={l('agy-dart is offline', 'agy-dart 离线')} description={data.error} />}
       {data?.installed && !data.error && (
         <>
+          <UpdateBanners data={data} />
           <Alerts data={data} />
           <Tabs label={l('Monitor sections', '监控页面')} value={tabValue} onChange={value => {
             set(tab, value)

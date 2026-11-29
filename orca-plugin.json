@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "agy-dart-monitor",
   "name": "agy-dart Monitor for Orca",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Unofficial Orca sidebar & status-bar monitor for Antigravity agy-dart (by zou172866): live context window, KV cache, estimated token cost, session performance (TTFT & tok/s), Antigravity quota, token savings, safety alerts & FTS5 search.",
   "license": "MIT",
   "author": {
@@ -71,10 +71,10 @@
       {
         "key": "currency",
         "type": "string",
-        "default": "both",
+        "default": "USD",
         "title": "Cost display currency",
-        "enum": ["both", "USD", "CNY"],
-        "enumLabels": ["USD + CNY ($ · ¥)", "USD ($)", "CNY (¥)"]
+        "enum": ["USD", "CNY"],
+        "enumLabels": ["USD ($)", "CNY (¥)"]
       },
       {
         "key": "locale",

@@ -32,7 +32,10 @@ const REQUIRED_ROUTES = [
   '/api/read-dedup',
   '/api/watchdog',
   '/api/safety-audit',
-  '/api/watchdog/action'
+  '/api/watchdog/action',
+  '/api/version',
+  '/api/auto-update',
+  '/api/update'
 ]
 
 let mod

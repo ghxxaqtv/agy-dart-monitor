@@ -1,5 +1,5 @@
 
-import type { CacheWarmth, DoctorResponse, HandoffResponse, MonitorSnapshot, PerformanceSummary, SafetySeverity, Scope, SearchResponse, Session, SourceChunksResponse } from './protocol'
+import type { CacheWarmth, DoctorResponse, HandoffResponse, MonitorSnapshot, PerformanceSummary, SafetySeverity, Scope, SearchResponse, Session, SourceChunksResponse, UpstreamAutoUpdate, UpstreamUpdateResult, UpstreamVersionInfo } from './protocol'
 import { computeCost } from './cost'
 
 export type Row = Record<string, unknown>
@@ -184,7 +184,55 @@ export function normalizeSnapshot({
     sources: sources.slice(0, 25).flatMap(s => {
       const id = text(s.id, 96)
       return id ? [{ id, title: snapshotText(s.label, 96) || id, bytes: num(s.bytes_total), chunks: num(s.chunk_count) }] : []
-    })
+    }),
+    autoUpdate: normalizeAutoUpdate(stats)
+  }
+}
+
+export function normalizeAutoUpdate(data: Row): UpstreamAutoUpdate {
+  const install = row(data.autoUpdateInstall)
+  const notice = row(data.autoUpdateNotice)
+  const version = text(notice.version, 48)
+  return {
+    checkEnabled: data.autoUpdateCheckEnabled !== false,
+    enabled: install.enabled === true,
+    source: text(install.source, 48) || 'default',
+    notice: version ? {
+      version,
+      previousVersion: text(notice.previousVersion, 48),
+      updatedAt: text(notice.updatedAt, 48),
+      releaseUrl: text(notice.releaseUrl, 256)
+    } : null
+  }
+}
+
+export function normalizeVersionInfo(data: Row, fallbackCurrent = ''): UpstreamVersionInfo {
+  const rawStatus = text(data.status, 32)
+  const status: UpstreamVersionInfo['status'] = rawStatus === 'current' || rawStatus === 'update' || rawStatus === 'error'
+    ? rawStatus : 'idle'
+  return {
+    status,
+    currentVersion: text(data.currentVersion, 48) || text(fallbackCurrent, 48),
+    latestVersion: text(data.latestVersion, 48),
+    releaseTag: text(data.releaseTag, 48),
+    releaseUrl: text(data.releaseUrl, 256),
+    publishedAt: text(data.publishedAt, 48),
+    hasVerifiedAsset: Boolean(text(data.assetSha256, 128) && text(data.assetName, 128)),
+    reason: text(data.reason, 64),
+    error: text(data.error, 300)
+  }
+}
+
+export function normalizeUpdateResult(data: Row, fallbackPrevious = ''): UpstreamUpdateResult {
+  const ok = data.status === 'updated' && data.ok !== false
+  return {
+    ok,
+    status: ok ? 'updated' : 'error',
+    previousVersion: text(data.previousVersion, 48) || text(fallbackPrevious, 48),
+    version: text(data.version, 48),
+    releaseTag: text(data.releaseTag, 48),
+    releaseUrl: text(data.releaseUrl, 256),
+    ...(ok ? {} : { error: text(data.error, 300) || text(data.reason, 120) || 'Update failed' })
   }
 }
 

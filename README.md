@@ -16,12 +16,12 @@ Bring `Antigravity-agy-dart`'s live monitoring into **Orca's right sidebar** and
 
 - **Bottom Status Bar / 底部状态栏**：Real-time context %, KV-cache warmth & TTL (`CTX 47% · Warm 7m`), pause/stall/burn alerts, and multi-line hover summary. Click to refresh immediately.
 - **Overview / 概览**：Context window progress bar, model profile, KV-cache temperature & countdown, hit rate, tail reprocess tokens, short-gap cold-cliff guard status (`v1.10.3+`), token/noise savings breakdown, context composition, and recent cache turns table.
-- **Estimated Cost / 费用估算** — Expand the Overview section to see API-equivalent estimates for input, cache reads and writes, output (including thinking), cache savings and waste, and `agy-dart` plugin savings (1× uncached input to multi-turn cache replay range plus estimated cost without the plugin) for Conversation, App, and Global scopes. The status bar tooltip shows the estimated total and any savings. 展开概览中的「费用估算」可查看各范围的费用明细、插件节省估算区间与未装插件约花费参考，状态栏提示显示总估算费用及节省金额。
+- **Estimated Cost / 费用估算** — Expand the Overview section to see API-equivalent estimates for input, cache reads and writes, output (including thinking), cache savings and waste, and `agy-dart` plugin savings (1× uncached input to multi-turn cache replay range plus estimated cost without the plugin) for Conversation, App, and Global scopes, with a one-click `USD ($)` / `CNY (¥)` switch. The status bar tooltip shows the estimated total and any savings. 展开概览中的「费用估算」可查看各范围的费用明细、插件节省估算区间与未装插件约花费参考，支持一键切换美元或人民币显示，状态栏提示显示总估算费用及节省金额。
 - **Session Performance / 会话性能** — Reads local Antigravity conversation SQLite databases to show time to first token (TTFT), generation and end-to-end `tok/s`, turn duration, output and thinking token totals, and merges per-turn TTFT/speed/duration into Recent Cache Turns. 从本地会话 SQLite 读取首字延迟、英文单位词元速率与轮次耗时，并合并展示在「近期缓存轮次」中。
 - **Antigravity Quota / Antigravity 额度用量** — Shows five-hour and weekly balances and reset times. Opening the panel or pressing Refresh can run `agy -p /usage` in a separate process. The last successful result is cached for five minutes and remains visible if a refresh fails. 面板打开或手动刷新时按需查询额度，成功结果缓存五分钟。
 - **Sessions & Rescue / 会话与抢救**：Tracked sessions list, stall watchdog alerts (ack/clear), background safety-monitor burn alerts, and one-click Markdown **Handoff Brief** generation + Save As (`.md`).
 - **FTS5 Search / 全文检索**：Query `agy-dart`'s local SQLite FTS5 index and inspect indexed source chunks directly inside Orca.
-- **Controls & Doctor / 控制与诊断**：Live toggles for Protection Active/Paused, CLI Output Filter, Read Dedup, Read Cutoff presets (`host-45k` / `fast-32k` / `balanced-16k` / `strict-8k`), lossless **Compact DB** (`v1.10.0+`), two-step confirmed Maintenance/Purge, and Doctor health & reclaimable storage report.
+- **Controls & Doctor / 控制与诊断**：Live toggles for Protection Active/Paused, CLI Output Filter, Read Dedup, Read Cutoff presets (`host-45k` / `fast-32k` / `balanced-16k` / `strict-8k`), lossless **Compact DB** (`v1.10.0+`), two-step confirmed Maintenance/Purge, **agy-dart Updates** (auto-update toggle synced with upstream, manual update check, and SHA256-verified one-click update), and Doctor health & reclaimable storage report.
 - **Bilingual UI / 中英双语**：Automatically follows Orca's UI locale (`zh-CN` / `en`), overridable in plugin settings.
 
 ---
@@ -59,7 +59,7 @@ This plugin uses Orca's `trusted-worker` profile so its local Node worker can im
 
 The monitor reads session telemetry from local files. The `agy` CLI uses your Antigravity account to look up quota when requested.
 
-The `currency` setting accepts `both` (default), `USD`, or `CNY`. When CNY is displayed, the worker uses a keyless public USD-to-CNY lookup cached for 24 hours. It sends no local or session data and uses the last stored rate or 7.2 if the lookup fails. 仅在显示人民币时查询公开汇率，无需密钥，不发送本地或会话数据，汇率缓存 24 小时。
+The `currency` setting accepts `USD` (default) or `CNY` and can also be switched directly inside the **Estimated Cost** section. When `CNY` is selected, the worker uses a keyless public USD-to-CNY lookup cached for 24 hours. It sends no local or session data and uses the last stored rate or 7.2 if the lookup fails. 可在设置或「费用估算」内直接切换美元或人民币显示；仅在显示人民币时查询公开汇率，无需密钥，不发送本地或会话数据，汇率缓存 24 小时。
 
 ---
 

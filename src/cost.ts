@@ -105,7 +105,7 @@ export function computeCost(
 }
 
 export function currencyMode(value: unknown): CurrencyMode {
-  return value === 'USD' || value === 'CNY' ? value : 'both'
+  return value === 'CNY' ? 'CNY' : 'USD'
 }
 
 function amount(value: number, symbol: string): string {
@@ -124,13 +124,9 @@ function range(low: number, high: number, symbol: string): string {
 }
 
 export function formatMoney(usd: number, mode: CurrencyMode, usdToCny: number): string {
-  if (mode === 'USD') return amount(usd, '$')
-  const cny = amount(usd * usdToCny, '¥')
-  return mode === 'CNY' ? cny : amount(usd, '$') + ' · ' + cny
+  return mode === 'CNY' ? amount(usd * usdToCny, '¥') : amount(usd, '$')
 }
 
 export function formatMoneyRange(lowUsd: number, highUsd: number, mode: CurrencyMode, usdToCny: number): string {
-  if (mode === 'USD') return range(lowUsd, highUsd, '$')
-  const cny = range(lowUsd * usdToCny, highUsd * usdToCny, '¥')
-  return mode === 'CNY' ? cny : range(lowUsd, highUsd, '$') + ' · ' + cny
+  return mode === 'CNY' ? range(lowUsd * usdToCny, highUsd * usdToCny, '¥') : range(lowUsd, highUsd, '$')
 }

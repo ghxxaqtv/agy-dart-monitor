@@ -377,10 +377,9 @@ test('adds estimated cost to the status tooltip in each currency while preservin
     diag: { estimatedInputCostUsd: .42, estimatedSavedUsd: .2 } })
   const now = Date.now()
   const baseline = main.statusFor(state, now)
-  assert.match(baseline.tooltip, /Est\. cost: ~\$0\.42 · ¥3\.02 \(saved \$0\.20 · ¥1\.44\)/)
+  assert.match(baseline.tooltip, /Est\. cost: ~\$0\.42 \(saved \$0\.20\)/)
   for (const [currency, line] of [
-    ['USD', 'Est. cost: ~$0.42 (saved $0.20)'], ['CNY', 'Est. cost: ~¥3.36 (saved ¥1.60)'],
-    ['both', 'Est. cost: ~$0.42 · ¥3.36 (saved $0.20 · ¥1.60)']
+    ['USD', 'Est. cost: ~$0.42 (saved $0.20)'], ['CNY', 'Est. cost: ~¥3.36 (saved ¥1.60)']
   ] as const) {
     const status = main.statusFor(state, now, { currency, usdToCny: 8 })
     assert.equal(status.text, baseline.text)
@@ -399,12 +398,12 @@ test('refreshes FX in the background, shares requests and updates the tooltip wh
     version: '1.9.4', close() {}, listSources: async () => [],
     request: async route => route === 'cache-diag' ? { estimatedInputCostUsd: .42 } : {}
   }))
-  const host = mockHost({ settings: { currency: 'both' } })
+  const host = mockHost({ settings: { currency: 'CNY' } })
   const worker = await mountWorker(main, { host })
   try {
     const snapshot = await worker.request('monitor.snapshot', {})
     assert.equal(snapshot.cost.totalUsd, .42)
-    assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /Est\. cost: ~\$0\.42 · ¥3\.02/)
+    assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /Est\. cost: ~¥3\.02/)
     const first = worker.request('monitor.exchangeRate', {})
     const concurrent = worker.request('monitor.exchangeRate', { forceRefresh: true })
     await setImmediate()
@@ -412,7 +411,7 @@ test('refreshes FX in the background, shares requests and updates the tooltip wh
     resolve(sample)
     assert.deepEqual(await Promise.all([first, concurrent]), [sample, sample])
     await setImmediate()
-    assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /Est\. cost: ~\$0\.42 · ¥3\.36/)
+    assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /Est\. cost: ~¥3\.36/)
     assert.deepEqual(host.data().storage['fx.usdCny'], sample)
     assert.deepEqual(await worker.request('monitor.exchangeRate', {}), sample)
     assert.equal(executions, 1)
@@ -445,18 +444,18 @@ test('falls back to expired stored FX or the default and skips live FX in USD mo
     throw new Error('Rate lookup failed')
   })
   try {
-    for (const currency of ['USD', 'CNY', 'both'] as const) {
+    for (const [currency, hasStored] of [['USD', true], ['CNY', true], ['CNY', false]] as const) {
       executions = 0
       const host = mockHost({ settings: { currency, agyDartPluginPath: '__nonexistent_agy_dart_path__' },
-        storage: currency === 'both' ? {} : { 'fx.usdCny': stale } })
+        storage: hasStored ? { 'fx.usdCny': stale } : {} })
       const worker = await mountWorker(main, { host })
       try {
         await worker.request('monitor.snapshot', {})
         const fx = await worker.request('monitor.exchangeRate', { forceRefresh: true })
         assert.deepEqual(fx, currency === 'USD' ? stale :
-          currency === 'CNY' ? { ...stale, error: 'Rate lookup failed' } : fallbackExchangeRate('Rate lookup failed'))
+          hasStored ? { ...stale, error: 'Rate lookup failed' } : fallbackExchangeRate('Rate lookup failed'))
         assert.equal(executions === 0, currency === 'USD')
-        assert.deepEqual(host.data().storage['fx.usdCny'], currency === 'both' ? undefined : stale)
+        assert.deepEqual(host.data().storage['fx.usdCny'], hasStored ? stale : undefined)
         assert.deepEqual(worker.refusals, [])
       } finally {
         await worker.deactivate()
@@ -504,6 +503,79 @@ test('supports v1.10.4 parent-workspace binding, cross-workspace unbound isolati
     assert.equal(compact.ok, false)
     assert.match(compact.error ?? '', /1\.10\.0/)
   } finally {
+    await worker.deactivate()
+    main.setBridgeFactoryForTesting()
+  }
+})
+
+test('checks upstream versions, toggles auto-update with background cycle, and runs in-place updates', async () => {
+  let installed = '1.10.3'
+  let autoEnabled = false
+  let autoCycles = 0
+  const calls: [string, Row][] = []
+  main.setBridgeFactoryForTesting(async () => ({
+    get version() { return installed },
+    close() {}, listSources: async () => [],
+    async refreshVersion() { return installed },
+    async runAutoUpdateCycle() {
+      autoCycles++
+      return { ok: true, action: 'checked' }
+    },
+    async requestRaw(route, body = {}) {
+      calls.push([route, body])
+      if (route === 'version') {
+        return {
+          ok: true, status: 'update', currentVersion: installed, latestVersion: '1.10.4',
+          releaseTag: 'v1.10.4', releaseUrl: 'https://github.com/zou172866/Antigravity-agy-dart/releases/tag/v1.10.4',
+          assetName: 'agy-dart-1.10.4.tgz', assetSha256: 'a'.repeat(64)
+        }
+      }
+      if (route === 'update') {
+        installed = String(body.version)
+        return { ok: true, status: 'updated', previousVersion: '1.10.3', version: installed, releaseTag: 'v' + installed }
+      }
+      return {}
+    },
+    async request(route, body = {}) {
+      calls.push([route, body])
+      if (route === 'auto-update') {
+        if (typeof body.enabled === 'boolean') autoEnabled = body.enabled
+        return { ok: true, autoUpdateInstall: { enabled: autoEnabled, source: 'sqlite' }, autoUpdateNotice: null }
+      }
+      if (route === 'stats') {
+        return { version: installed, autoUpdateInstall: { enabled: autoEnabled, source: 'sqlite' }, autoUpdateNotice: null }
+      }
+      return {}
+    }
+  }))
+  const prevEnv = process.env.AGY_DART_DISABLE_AUTO_UPDATE_CHECK
+  delete process.env.AGY_DART_DISABLE_AUTO_UPDATE_CHECK
+  const worker = await mountWorker(main, { host: mockHost() })
+  try {
+    const info = await worker.request('monitor.checkVersion', { mode: 'manual', fresh: true })
+    assert.equal(info.status, 'update')
+    assert.equal(info.latestVersion, '1.10.4')
+    assert.equal(info.hasVerifiedAsset, true)
+
+    const toggled = await worker.request('monitor.setAutoUpdate', { enabled: true })
+    assert.equal(toggled.enabled, true)
+    await setImmediate()
+    assert.equal(autoCycles, 1)
+
+    const updated = await worker.request('monitor.updateUpstream', { version: '1.10.4' })
+    assert.equal(updated.ok, true)
+    assert.equal(updated.version, '1.10.4')
+    assert.equal((await worker.request('monitor.snapshot', { forceRefresh: true })).version, '1.10.4')
+
+    const bad = await worker.request('monitor.updateUpstream', { version: 'not-a-semver' })
+    assert.equal(bad.ok, false)
+
+    process.env.AGY_DART_DISABLE_AUTO_UPDATE_CHECK = '1'
+    const skipped = await worker.request('monitor.checkVersion', { mode: 'auto' })
+    assert.equal(skipped.status, 'idle')
+  } finally {
+    if (prevEnv === undefined) delete process.env.AGY_DART_DISABLE_AUTO_UPDATE_CHECK
+    else process.env.AGY_DART_DISABLE_AUTO_UPDATE_CHECK = prevEnv
     await worker.deactivate()
     main.setBridgeFactoryForTesting()
   }

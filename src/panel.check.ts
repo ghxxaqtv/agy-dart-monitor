@@ -25,6 +25,7 @@ process.env.AGY_DART_SAFETY_STATE_PATH = join(scratch, 'safety-audit-state.json'
 process.env.AGY_DART_DISABLE_TTL_KEEPALIVE = '1'
 process.env.AGY_DART_DISABLE_QUOTA_CLI = '1'
 process.env.AGY_DART_DISABLE_FX_FETCH = '1'
+process.env.AGY_DART_DISABLE_AUTO_UPDATE_CHECK = '1'
 
 export default defineCheck({
   live: {},

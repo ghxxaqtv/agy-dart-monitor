@@ -5,7 +5,7 @@ import { readQuota, storedQuota, unavailableQuota } from './antigravity-quota'
 import { readPerformance } from './antigravity-telemetry'
 import { currencyMode, formatMoney } from './cost'
 import { DEFAULT_USD_TO_CNY, fallbackExchangeRate, FX_TTL_MS, readExchangeRate, storedExchangeRate } from './exchange-rate'
-import { conversation, emptyPerformance, errorText, normalizeChunks, normalizeDoctor, normalizeHandoff, normalizeSearch, normalizeSnapshot, num, row, rows, type Row } from './normalize'
+import { conversation, emptyPerformance, errorText, normalizeAutoUpdate, normalizeChunks, normalizeDoctor, normalizeHandoff, normalizeSearch, normalizeSnapshot, normalizeUpdateResult, normalizeVersionInfo, num, row, rows, type Row } from './normalize'
 import type { AntigravityQuota, CurrencyMode, ExchangeRate, MonitorSnapshot, PerformanceSummary, SnapshotRequest, Target, Toggle } from './protocol'
 
 const STATUS_ITEM = 'agy-dart-status'
@@ -14,6 +14,9 @@ const quotaStorageKey = 'antigravity.quota'
 const quotaTtlMs = 300_000
 const fxStorageKey = 'fx.usdCny'
 const fxRetryMs = 15 * 60 * 1000
+const autoUpdateInitialMs = 20_000
+const autoUpdatePeriodMs = 6 * 60 * 60 * 1000
+const semverRe = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
 const toggleRoutes: Record<Toggle, string> = { active: 'toggle-active', cliFilter: 'cli-filter', readDedup: 'read-dedup' }
 
 type Focus = { cwd: string; conversationId: string }
@@ -44,7 +47,7 @@ export function setExchangeRateReaderForTesting(reader: typeof exchangeRateReade
 }
 
 export function statusFor(snapshot: MonitorSnapshot, now = Date.now(),
-  { currency = 'both', usdToCny = DEFAULT_USD_TO_CNY }: { currency?: CurrencyMode; usdToCny?: number } = {}
+  { currency = 'USD', usdToCny = DEFAULT_USD_TO_CNY }: { currency?: CurrencyMode; usdToCny?: number } = {}
 ): Status {
   const { installed, error, safety, context, cache, savings, protection, sessions, cost } = snapshot
   const ttlSec = Math.ceil((cache.estimatedExpireTs - now) / 1000)
@@ -119,11 +122,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   let cachedQuota: AntigravityQuota | undefined
   let quotaHydration: Promise<void> | undefined
   let quotaFlight: Promise<AntigravityQuota> | undefined
-  let currency: CurrencyMode = 'both'
+  let currency: CurrencyMode = 'USD'
   let cachedFx: ExchangeRate | undefined
   let fxHydration: Promise<void> | undefined
   let fxFlight: Promise<ExchangeRate> | undefined
   let fxAttemptedAt = -Infinity
+  let autoUpdateTimer: ReturnType<typeof setTimeout> | undefined
+  let autoUpdateFlight: Promise<void> | undefined
 
   async function loadStoredQuota(): Promise<void> {
     try { cachedQuota = storedQuota(await orca.storage.get(quotaStorageKey)) }
@@ -307,6 +312,42 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  function autoUpdateDisabled(): boolean {
+    return process.env.AGY_DART_DISABLE_AUTO_UPDATE_CHECK === '1'
+  }
+
+  function scheduleAutoUpdate(delayMs: number): void {
+    clearTimeout(autoUpdateTimer)
+    if (stopped || autoUpdateDisabled()) return
+    autoUpdateTimer = setTimeout(() => {
+      void runAutoUpdate().finally(() => scheduleAutoUpdate(autoUpdatePeriodMs))
+    }, delayMs)
+    autoUpdateTimer.unref?.()
+  }
+
+  async function runAutoUpdate(): Promise<void> {
+    if (stopped || autoUpdateDisabled()) return
+    if (autoUpdateFlight) return autoUpdateFlight
+    autoUpdateFlight = (async () => {
+      try {
+        const source = await getBridge()
+        if (!source.runAutoUpdateCycle) return
+        const result = await source.runAutoUpdateCycle()
+        if (result?.action === 'updated' && !stopped) {
+          await source.refreshVersion?.()
+          await enqueue(() => refreshAll(true))
+        }
+      } catch (error) {
+        if (!stopped) orca.log('agy-dart auto-update: ' + errorText(error))
+      }
+    })().finally(() => { autoUpdateFlight = undefined })
+    return autoUpdateFlight
+  }
+
+  function requestRaw(source: Bridge, route: string, input: Row = {}): Promise<Row> {
+    return source.requestRaw ? source.requestRaw(route, input) : source.request(route, input)
+  }
+
   function schedule(): void {
     clearTimeout(timer)
     if (!stopped) timer = setTimeout(() => kick(), intervalMs)
@@ -452,19 +493,64 @@ export default function activate(orca: OrcaWorkerApi): void {
     orca.panels.handle('monitor.doctor', (_input, ctx) => enqueue(async () => {
       const source = await getBridge()
       return normalizeDoctor(await source.request('doctor'), path, source.version)
-    }, ctx.signal))
+    }, ctx.signal)),
+    orca.panels.handle('monitor.checkVersion', async input => {
+      const mode = input?.mode === 'auto' ? 'auto' : 'manual'
+      const source = await getBridge()
+      if (mode === 'auto' && autoUpdateDisabled()) {
+        return normalizeVersionInfo({ status: 'idle', currentVersion: source.version }, source.version)
+      }
+      try {
+        const result = await requestRaw(source, 'version', { mode, fresh: input?.fresh === true })
+        return normalizeVersionInfo(result, source.version)
+      } catch (error) {
+        return normalizeVersionInfo({ status: 'error', currentVersion: source.version, error: errorText(error) }, source.version)
+      }
+    }),
+    orca.panels.handle('monitor.setAutoUpdate', (input, ctx) => enqueue(async () => {
+      const body: Row = {}
+      if (typeof input?.enabled === 'boolean') body.enabled = input.enabled
+      if (input?.dismissNotice === true) body.dismissNotice = true
+      if (!Object.keys(body).length) throw new Error('Expected enabled or dismissNotice')
+      const source = await getBridge()
+      const result = await source.request('auto-update', body)
+      await refreshAll(true)
+      if (body.enabled === true) void runAutoUpdate()
+      return normalizeAutoUpdate(result)
+    }, ctx.signal)),
+    orca.panels.handle('monitor.updateUpstream', async input => {
+      const version = typeof input?.version === 'string' ? input.version.trim().replace(/^v/i, '') : ''
+      if (!semverRe.test(version)) {
+        return normalizeUpdateResult({ ok: false, status: 'error', error: 'Invalid version string' })
+      }
+      const source = await getBridge()
+      const previous = source.version
+      try {
+        const result = await requestRaw(source, 'update', { version })
+        const normalized = normalizeUpdateResult(result, previous)
+        if (normalized.ok) {
+          await source.refreshVersion?.()
+          await enqueue(() => refreshAll(true))
+        }
+        return normalized
+      } catch (error) {
+        return normalizeUpdateResult({ ok: false, status: 'error', error: errorText(error) }, previous)
+      }
+    })
   ]
 
   stopWorker = async () => {
     stopped = true
     clearTimeout(timer)
     clearTimeout(debounce)
+    clearTimeout(autoUpdateTimer)
     for (const sub of subscriptions) sub.dispose()
     await queue
     await bridge?.close()
   }
 
   kick(true)
+  scheduleAutoUpdate(autoUpdateInitialMs)
 }
 
 export async function deactivate(): Promise<void> {

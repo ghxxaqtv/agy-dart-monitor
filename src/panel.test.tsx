@@ -22,6 +22,10 @@ const quota: AntigravityQuota = {
 }
 const noQuota: AntigravityQuota = { available: false, items: [], fetchedAt: 0 }
 const fallbackFx = fallbackExchangeRate()
+const idleVersion = {
+  status: 'idle' as const, currentVersion: '1.10.4', latestVersion: '', releaseTag: '',
+  releaseUrl: '', publishedAt: '', hasVerifiedAsset: false, reason: '', error: ''
+}
 
 const snapshot: MonitorSnapshot = {
   installed: true, pluginPath: 'C:/agy-dart', version: '1.9.4', scope: 'conversation',
@@ -48,7 +52,8 @@ const snapshot: MonitorSnapshot = {
     { id: 'other-123', title: 'Other session', workspace: 'Dev', phase: 'LLM', contextPct: 40, cache: 'expiring', stall: 'none' }
   ],
   safety: { severity: 'none', status: 'ok', summaryEn: '', summaryZh: '', guidance: [], prechecks: 3, heavyReviews: 0, recentHeavyReviews: 0, rateLimits: 0, heavyEvents: [] },
-  sources: [{ id: 'source-1', title: 'Workspace notes', bytes: 8192, chunks: 2 }]
+  sources: [{ id: 'source-1', title: 'Workspace notes', bytes: 8192, chunks: 2 }],
+  autoUpdate: { checkEnabled: true, enabled: false, source: 'default', notice: null }
 }
 
 async function dispose(view: TestPanel) {
@@ -68,6 +73,7 @@ test('shows overview, changes tabs, switches conversations and requests scoped c
     requests: {
       'monitor.quota': noQuota,
       'monitor.exchangeRate': fallbackFx,
+      'monitor.checkVersion': idleVersion,
       'monitor.snapshot': input => {
         calls.push(['snapshot', input])
         return { ...data, scope: input.scope ?? 'conversation', requestedConversationId: input.conversationId ?? '',
@@ -170,6 +176,7 @@ test('renders safety alerts with guidance and opens a safety handoff', async () 
       'monitor.snapshot': snapshot,
       'monitor.quota': noQuota,
       'monitor.exchangeRate': fallbackFx,
+      'monitor.checkVersion': idleVersion,
       'monitor.handoff': input => ({ markdown: '# Safety brief', summary: '', truncated: false, hasSafetyContext: input.includeSafety === true })
     }
   })
@@ -200,7 +207,7 @@ test('renders a localized installation empty state', async () => {
     host: mockHost({
       settings: { locale: 'auto' },
       requests: { 'monitor.snapshot': { ...snapshot, installed: false, error: 'Missing file' },
-        'monitor.quota': noQuota, 'monitor.exchangeRate': fallbackFx }
+        'monitor.quota': noQuota, 'monitor.exchangeRate': fallbackFx, 'monitor.checkVersion': idleVersion }
     })
   })
   try {
@@ -214,7 +221,7 @@ test('renders a localized installation empty state', async () => {
 
 test('shows session measurements, merges performance into recent cache turns, and handles empty performance', async () => {
   const view = await mount(panel, { host: mockHost({ requests: {
-    'monitor.snapshot': snapshot, 'monitor.quota': noQuota, 'monitor.exchangeRate': fallbackFx
+    'monitor.snapshot': snapshot, 'monitor.quota': noQuota, 'monitor.exchangeRate': fallbackFx, 'monitor.checkVersion': idleVersion
   } }) })
   try {
     assert.ok(view.find({ type: 'Card', label: 'Session Performance' }))
@@ -253,6 +260,7 @@ test('loads quota on setup and retains balances on a failed refresh', async () =
   const host = mockHost({ requests: {
     'monitor.snapshot': snapshot,
     'monitor.exchangeRate': fallbackFx,
+    'monitor.checkVersion': idleVersion,
     'monitor.quota': async input => {
       requests.push(input)
       if (input.forceRefresh) {
@@ -302,6 +310,7 @@ test('localizes performance and quota, including unavailable quota and unstarted
       requests: {
         'monitor.snapshot': snapshot,
         'monitor.exchangeRate': fallbackFx,
+        'monitor.checkVersion': idleVersion,
         'monitor.quota': input => input.forceRefresh ? quota : { ...noQuota, error: 'agy executable not found' }
       }
     })
@@ -328,52 +337,52 @@ test('localizes performance and quota, including unavailable quota and unstarted
   }
 })
 
-test('shows collapsed cost totals, expands the breakdown and switches currencies', async () => {
+test('shows collapsed cost totals, expands the breakdown and toggles USD/CNY in-panel', async () => {
   const fetchedAt = Date.now()
   let requests = 0
-  let nextMode: CurrencyMode = 'USD'
-  const host = mockHost({ settings: { locale: 'en' }, requests: {
-    'monitor.snapshot': snapshot, 'monitor.quota': noQuota,
+  const host = mockHost({ settings: { locale: 'en', currency: 'USD' }, requests: {
+    'monitor.snapshot': snapshot, 'monitor.quota': noQuota, 'monitor.checkVersion': idleVersion,
     'monitor.exchangeRate': input => {
       assert.deepEqual(input, { forceRefresh: false })
       requests++
       return { usdToCny: 8, fetchedAt, source: 'live' }
     }
   } })
-  const view = await mount({
-    setup: panel.setup,
-    default: () => <Stack>
-      <Button onPress={() => settings.set('currency', nextMode)}>Set cost currency</Button>
-      <panel.default />
-    </Stack>
-  }, { host })
+  const view = await mount(panel, { host })
   const section = { type: 'Collapsible', label: 'Estimated Cost' }
   try {
-    assert.equal(view.find(section)?.props.description, '~$0.42 · ¥3.36')
+    assert.equal(view.find(section)?.props.description, '~$0.42')
     assert.equal(view.find(section)?.props.defaultOpen, false)
+    assert.equal(requests, 0)
     await view.toggle(section)
-    const tree = JSON.stringify(view.tree())
-    assert.match(tree, /Total estimated cost.*~\$0\.42 · ¥3\.36/)
-    assert.match(tree, /Uncached input.*\$0\.30 · ¥2\.40 · 100,000/)
-    assert.match(tree, /Cache read.*\$0\.06 · ¥0\.48 · 200,000/)
-    assert.match(tree, /Cache write.*\$0\.04 · ¥0\.30 · 10,000/)
-    assert.match(tree, /Output \/ Thinking.*\$0\.02 · ¥0\.18 · 1,500 \(500 thinking\)/)
-    assert.match(tree, /Saved by cache.*\$0\.50 · ¥4\.00 · 54%.*success/)
-    assert.match(tree, /Saved by plugin.*~\$0\.0061–\$0\.0073 · ¥0\.05–¥0\.06 · 2,048.*success/)
-    assert.match(tree, /Est\. without plugin.*~\$0\.43 · ¥3\.41–¥3\.42/)
-    assert.match(tree, /Plugin savings range: 1× uncached input to multi-turn cache replay\./)
-    assert.match(tree, /Cache bust waste.*\$0\.01 · ¥0\.08.*warning/)
-    assert.match(tree, /Reference API pricing.*\$3.*\/ \$15 per 1M/)
+    const usdTree = JSON.stringify(view.tree())
+    assert.match(usdTree, /Total estimated cost.*~\$0\.42/)
+    assert.match(usdTree, /Uncached input.*\$0\.30 · 100,000/)
+    assert.match(usdTree, /Cache read.*\$0\.06 · 200,000/)
+    assert.match(usdTree, /Cache write.*\$0\.04 · 10,000/)
+    assert.match(usdTree, /Output \/ Thinking.*\$0\.02 · 1,500 \(500 thinking\)/)
+    assert.match(usdTree, /Saved by cache.*\$0\.50 · 54%.*success/)
+    assert.match(usdTree, /Saved by plugin.*~\$0\.0061–\$0\.0073 · 2,048.*success/)
+    assert.match(usdTree, /Est\. without plugin.*~\$0\.43/)
+    assert.match(usdTree, /Plugin savings range: 1× uncached input to multi-turn cache replay\./)
+    assert.match(usdTree, /Cache bust waste.*\$0\.01.*warning/)
+    assert.match(usdTree, /Reference API pricing.*\$3.*\/ \$15 per 1M/)
+    assert.equal(usdTree.includes('1 USD = 8 CNY'), false)
+    assert.equal(/~¥|¥\d/.test(usdTree), false)
+
+    await view.press({ type: 'Button', text: 'CNY (¥)' })
+    assert.equal(view.find(section)?.props.description, '~¥3.36')
+    assert.ok(requests >= 1)
+    const cnyTree = JSON.stringify(view.tree())
+    assert.match(cnyTree, /Uncached input.*¥2\.40 · 100,000/)
+    assert.match(cnyTree, /Saved by plugin.*~¥0\.05–¥0\.06 · 2,048/)
+    assert.match(cnyTree, /1 USD = 8 CNY/)
     assert.ok(view.findAll({ type: 'RelativeTime' }).some(el => el.props.at === fetchedAt))
-    for (const [mode, total, requestCount] of [
-      ['USD', '~$0.42', 1], ['CNY', '~¥3.36', 2], ['both', '~$0.42 · ¥3.36', 3]
-    ] as const) {
-      nextMode = mode
-      await view.press({ text: 'Set cost currency' })
-      assert.equal(view.find(section)?.props.description, total)
-      assert.equal(requests, requestCount)
-      assert.equal(JSON.stringify(view.tree()).includes('1 USD = 8 CNY'), mode !== 'USD')
-    }
+
+    await view.press({ type: 'Button', text: 'USD ($)' })
+    assert.equal(view.find(section)?.props.description, '~$0.42')
+    assert.equal(JSON.stringify(view.tree()).includes('1 USD = 8 CNY'), false)
+
     await view.post('monitor.updated', { ...snapshot, cost: { ...snapshot.cost, cacheWriteTokens: 0,
       cacheWriteUsd: 0, wastedUsd: 0, pluginSavedTokens: 0, pluginSavedLowUsd: 0, pluginSavedHighUsd: 0, pricingBasis: 'estimated' } })
     assert.equal(/Cache write|Cache bust waste|Est\. without plugin/.test(JSON.stringify(view.tree())), false)
@@ -387,25 +396,60 @@ test('shows collapsed cost totals, expands the breakdown and switches currencies
   }
 })
 
-test('localizes the cost details and empty state with fallback FX', async () => {
+test('localizes the cost details, empty state and upstream update controls', async () => {
+  let current = { ...snapshot, version: '1.10.3' }
+  const updateCalls: [string, unknown][] = []
   const view = await mount(panel, { host: mockHost({ settings: { locale: 'zh-CN', currency: 'CNY' }, requests: {
-    'monitor.snapshot': snapshot, 'monitor.quota': noQuota, 'monitor.exchangeRate': fallbackFx
+    'monitor.snapshot': () => current,
+    'monitor.quota': noQuota,
+    'monitor.exchangeRate': fallbackFx,
+    'monitor.doctor': () => ({
+      healthy: true, status: 'HEALTHY', sqliteVersion: '3.50', dbSizeBytes: 4096, walSizeBytes: 2048,
+      reclaimableBytes: 0, reclaimablePct: 0, lastVacuumAt: '', schemaVersion: '4',
+      trackedFileReads: 5, totalEvents: 24, dbPath: 'ctx.db', pluginPath: current.pluginPath, version: current.version
+    }),
+    'monitor.checkVersion': input => {
+      updateCalls.push(['check', input])
+      return {
+        status: 'update', currentVersion: current.version, latestVersion: '1.10.4',
+        releaseTag: 'v1.10.4', releaseUrl: '', publishedAt: '', hasVerifiedAsset: true, reason: '', error: ''
+      }
+    },
+    'monitor.setAutoUpdate': input => {
+      updateCalls.push(['auto', input])
+      const next = { checkEnabled: true, enabled: input.enabled === true, source: 'sqlite', notice: null }
+      current = { ...current, autoUpdate: next }
+      return next
+    },
+    'monitor.updateUpstream': input => {
+      updateCalls.push(['update', input])
+      current = { ...current, version: input.version }
+      return { ok: true, status: 'updated', previousVersion: '1.10.3', version: input.version, releaseTag: 'v' + input.version, releaseUrl: '' }
+    }
   } }) })
   const section = { type: 'Collapsible', label: '费用估算' }
   try {
     assert.equal(view.find(section)?.props.description, '~¥3.02')
     assert.equal(view.find(section)?.props.defaultOpen, false)
+    assert.ok(view.find({ type: 'Callout', label: '发现 agy-dart 新版本' }))
     await view.toggle(section)
     const tree = JSON.stringify(view.tree())
     for (const label of ['总估算费用', '未缓存输入', '缓存读取', '缓存写入', '输出 / 推理', '含推理 500', '缓存节省',
       '插件节省', '未装插件约花费', '插件节省口径', '缓存失效浪费', '参考 API 定价', '1 USD = 7.2 CNY', '备用汇率']) {
       assert.ok(tree.includes(label), label)
     }
-    await view.post('monitor.updated', { ...snapshot, cost: emptyCost })
+    await view.post('monitor.updated', { ...current, cost: emptyCost })
     assert.equal(view.find(section)?.props.description, '—')
     assert.ok(view.find({ text: '暂无词元用量记录。' }))
-    await view.post('monitor.updated', { ...snapshot, cache: { ...snapshot.cache, shortGapColdCount: 2, shortGapChurn: true, shortCliffSkipped: true } })
+    await view.post('monitor.updated', { ...current, cache: { ...current.cache, shortGapColdCount: 2, shortGapChurn: true, shortCliffSkipped: true } })
     assert.match(JSON.stringify(view.tree()), /短间隔冷崖.*2 · 已暂停自动保活.*warning/)
+
+    await view.select({ label: '监控页面' }, 'controls')
+    await view.toggle({ label: '自动更新 agy-dart' })
+    assert.deepEqual(updateCalls.at(-1), ['auto', { enabled: true }])
+    await view.press({ text: '更新至 v1.10.4' })
+    assert.deepEqual(updateCalls.at(-1), ['update', { version: '1.10.4' }])
+    assert.ok(view.find({ type: 'Callout', label: 'agy-dart 已更新至 v1.10.4' }))
   } finally {
     await dispose(view)
   }

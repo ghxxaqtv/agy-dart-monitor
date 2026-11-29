@@ -13,12 +13,16 @@ type Sidecar = {
     options?: { safetyAuditOptions?: { disableDesktopNotify?: boolean; persistState?: boolean } }
   ): void
   getWatchdogMonitor?(options: { notifyFn: () => { ok: boolean } }): unknown
+  runAutoUpdateCycle?(options?: Row): Promise<Row>
   closeRuntimeStore?(): void
   stopWatchdogMonitor?(): void
 }
 export type Bridge = {
   version: string
   request(route: string, input?: Row): Promise<Row>
+  requestRaw?(route: string, input?: Row): Promise<Row>
+  runAutoUpdateCycle?(): Promise<Row>
+  refreshVersion?(): Promise<string>
   listSources(scope: Scope, stats: Row): Promise<Row[]>
   close(): void | Promise<void>
 }
@@ -30,7 +34,7 @@ export function pluginRoot(configured: unknown): string {
   return /^~[/\\]/.test(path) ? resolve(homedir(), path.slice(2)) : resolve(path)
 }
 
-export function bindRoutes(server: Sidecar, persistState = true): Bridge['request'] {
+export function bindRawRoutes(server: Sidecar, persistState = true): Bridge['request'] {
   const routes = new Map<string, Route>()
   server.registerSidecarRoutes({
     config: {},
@@ -39,8 +43,15 @@ export function bindRoutes(server: Sidecar, persistState = true): Bridge['reques
   return async (route, input = {}) => {
     const handler = routes.get('/api/' + route)
     if (!handler) throw new Error('agy-dart is missing /api/' + route)
-    const result = row(await handler(input))
-    if (result.ok === false) throw new Error(text(result.error, 500) || 'agy-dart rejected ' + route)
+    return row(await handler(input))
+  }
+}
+
+export function bindRoutes(server: Sidecar, persistState = true): Bridge['request'] {
+  const requestRaw = bindRawRoutes(server, persistState)
+  return async (route, input = {}) => {
+    const result = await requestRaw(route, input)
+    if (result.ok === false) throw new Error(text(result.error, 500) || text(result.reason, 120) || 'agy-dart rejected ' + route)
     return result
   }
 }
@@ -54,15 +65,28 @@ export async function openBridge(pluginPath: string, persistSafetyState = true):
     finally { server.closeRuntimeStore?.() }
   }
   try {
-    const request = bindRoutes(server, persistSafetyState)
+    const requestRaw = bindRawRoutes(server, persistSafetyState)
+    const request: Bridge['request'] = async (route, input = {}) => {
+      const result = await requestRaw(route, input)
+      if (result.ok === false) throw new Error(text(result.error, 500) || text(result.reason, 120) || 'agy-dart rejected ' + route)
+      return result
+    }
     // The upstream sidecar owns OS notifications and keepalive delivery.
     server.getWatchdogMonitor?.({ notifyFn: () => ({ ok: false }) })
-    const version = await readFile(join(pluginPath, 'package.json'), 'utf8')
+    const readPackageVersion = () => readFile(join(pluginPath, 'package.json'), 'utf8')
       .then(data => text(row(JSON.parse(data)).version)).catch(() => '')
+    let currentVersion = await readPackageVersion()
     let dbPath = ''
 
     return {
-      version, request, close,
+      get version() { return currentVersion },
+      request, requestRaw, close,
+      runAutoUpdateCycle: server.runAutoUpdateCycle ? async () => row(await server.runAutoUpdateCycle?.()) : undefined,
+      async refreshVersion() {
+        const next = await readPackageVersion()
+        if (next) currentVersion = next
+        return currentVersion
+      },
       async listSources(scope, stats) {
         if (num(stats.sourcesCount) <= 0) return []
         dbPath ||= text((await request('doctor')).dbPath, 4096)

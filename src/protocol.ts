@@ -5,8 +5,40 @@ export type SnapshotRequest = { scope?: Scope; conversationId?: string; forceRef
 export type CacheWarmth = 'warm' | 'expiring' | 'cold'
 export type SafetySeverity = 'none' | 'medium' | 'high' | 'critical'
 export type Toggle = 'active' | 'cliFilter' | 'readDedup'
-export type CurrencyMode = 'both' | 'USD' | 'CNY'
+export type CurrencyMode = 'USD' | 'CNY'
 export type ExchangeRate = { usdToCny: number; fetchedAt: number; source: 'live' | 'fallback'; error?: string }
+export type UpstreamVersionInfo = {
+  status: 'idle' | 'current' | 'update' | 'error'
+  currentVersion: string
+  latestVersion: string
+  releaseTag: string
+  releaseUrl: string
+  publishedAt: string
+  hasVerifiedAsset: boolean
+  reason: string
+  error: string
+}
+export type UpstreamAutoUpdateNotice = {
+  version: string
+  previousVersion: string
+  updatedAt: string
+  releaseUrl: string
+}
+export type UpstreamAutoUpdate = {
+  checkEnabled: boolean
+  enabled: boolean
+  source: string
+  notice: UpstreamAutoUpdateNotice | null
+}
+export type UpstreamUpdateResult = {
+  ok: boolean
+  status: 'updated' | 'error'
+  previousVersion: string
+  version: string
+  releaseTag: string
+  releaseUrl: string
+  error?: string
+}
 export type CostSummary = {
   available: boolean
   uncachedInputTokens: number; cacheReadTokens: number; cacheWriteTokens: number
@@ -102,6 +134,7 @@ export type MonitorSnapshot = {
     heavyEvents: { at: string; model: string; reason: string; chars: number }[]
   }
   sources: IndexedSource[]
+  autoUpdate: UpstreamAutoUpdate
 }
 
 export type SearchResponse = {
@@ -150,6 +183,9 @@ declare module 'orca' {
     'monitor.maintenance': { input: Target & { action: 'purge' | 'maintenance' | 'compact' }; output: ActionResponse }
     'monitor.watchdogAction': { input: Target & { action: string }; output: MonitorSnapshot }
     'monitor.doctor': { input: Record<string, never>; output: DoctorResponse }
+    'monitor.checkVersion': { input: { mode?: 'auto' | 'manual'; fresh?: boolean }; output: UpstreamVersionInfo }
+    'monitor.setAutoUpdate': { input: { enabled?: boolean; dismissNotice?: boolean }; output: UpstreamAutoUpdate }
+    'monitor.updateUpstream': { input: { version: string }; output: UpstreamUpdateResult }
   }
   interface PluginPanelEvents {
     'monitor.updated': MonitorSnapshot
