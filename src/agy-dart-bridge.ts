@@ -10,9 +10,9 @@ type Route = (input: Row) => unknown
 type Sidecar = {
   registerSidecarRoutes(
     app: { config: Row; api(path: string, route: Route): void },
-    options?: { safetyAuditOptions?: { disableDesktopNotify?: boolean; persistState?: boolean } }
+    options?: { safetyAuditOptions?: { disableDesktopNotify?: boolean; disableRemoteNotify?: boolean; persistState?: boolean } }
   ): void
-  getWatchdogMonitor?(options: { notifyFn: () => { ok: boolean } }): unknown
+  getWatchdogMonitor?(options: { notifyFn: () => { ok: boolean }; remoteNotifyFn?: () => { ok: boolean } }): unknown
   runAutoUpdateCycle?(options?: Row): Promise<Row>
   closeRuntimeStore?(): void
   stopWatchdogMonitor?(): void
@@ -39,7 +39,7 @@ export function bindRawRoutes(server: Sidecar, persistState = true): Bridge['req
   server.registerSidecarRoutes({
     config: {},
     api: (path, route) => routes.set(path, route)
-  }, { safetyAuditOptions: { disableDesktopNotify: true, persistState } })
+  }, { safetyAuditOptions: { disableDesktopNotify: true, disableRemoteNotify: true, persistState } })
   return async (route, input = {}) => {
     const handler = routes.get('/api/' + route)
     if (!handler) throw new Error('agy-dart is missing /api/' + route)
@@ -71,8 +71,8 @@ export async function openBridge(pluginPath: string, persistSafetyState = true):
       if (result.ok === false) throw new Error(text(result.error, 500) || text(result.reason, 120) || 'agy-dart rejected ' + route)
       return result
     }
-    // The upstream sidecar owns OS notifications and keepalive delivery.
-    server.getWatchdogMonitor?.({ notifyFn: () => ({ ok: false }) })
+    // The upstream sidecar owns OS notifications, remote push alerts, and keepalive delivery.
+    server.getWatchdogMonitor?.({ notifyFn: () => ({ ok: false }), remoteNotifyFn: () => ({ ok: false }) })
     const readPackageVersion = () => readFile(join(pluginPath, 'package.json'), 'utf8')
       .then(data => text(row(JSON.parse(data)).version)).catch(() => '')
     let currentVersion = await readPackageVersion()
@@ -97,7 +97,7 @@ export async function openBridge(pluginPath: string, persistSafetyState = true):
         const db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 })
         try {
           const suffix = 'ORDER BY created_ts DESC, id LIMIT 25'
-          const select = 'SELECT id, label, bytes_total, chunk_count FROM sources'
+          const select = 'SELECT id, label, kind, bytes_total, chunk_count FROM sources'
           if (scope === 'global') return db.prepare(select + ' ' + suffix).all()
           if (scope === 'app') {
             return db.prepare(select + ' WHERE created_ts >= ? ' + suffix).all(num(stats.appStartTime))

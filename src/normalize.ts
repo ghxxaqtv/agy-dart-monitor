@@ -173,7 +173,7 @@ export function normalizeSnapshot({
     safety: {
       severity: severity(safety.severity), status: snapshotText(safety.status, 48),
       summaryEn: snapshotText(safety.summaryEn, 400), summaryZh: snapshotText(safety.summaryZh, 400),
-      guidance: rows(safety.actions, 4).map(a => ({ en: snapshotText(a.labelEn, 200), zh: snapshotText(a.labelZh, 200) })),
+      guidance: rows(safety.actions, 4).map(a => ({ en: snapshotText(a.labelEn, 400), zh: snapshotText(a.labelZh, 400) })),
       prechecks: num(safetyWindow.precheckCount), heavyReviews: num(safetyWindow.heavyReviewCount),
       recentHeavyReviews: num(safetyWindow.recentHeavyBurst5m),
       rateLimits: num(safetyWindow.rateLimit429Count) + num(safetyWindow.fallbackEscalationCount),
@@ -183,7 +183,8 @@ export function normalizeSnapshot({
     },
     sources: sources.slice(0, 25).flatMap(s => {
       const id = text(s.id, 96)
-      return id ? [{ id, title: snapshotText(s.label, 96) || id, bytes: num(s.bytes_total), chunks: num(s.chunk_count) }] : []
+      const kind = snapshotText(s.kind, 32)
+      return id ? [{ id, title: snapshotText(s.label, 96) || id, ...(kind ? { kind } : {}), bytes: num(s.bytes_total), chunks: num(s.chunk_count) }] : []
     }),
     autoUpdate: normalizeAutoUpdate(stats)
   }

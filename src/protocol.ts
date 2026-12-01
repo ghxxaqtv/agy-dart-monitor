@@ -45,6 +45,7 @@ export type CostSummary = {
   outputTokens: number; thinkingTokens: number
   uncachedInputUsd: number; cacheReadUsd: number; cacheWriteUsd: number
   inputTotalUsd: number; outputUsd: number; totalUsd: number
+  thinkingUsd: number; thinkingCostSharePct: number; thinkingBurn: boolean
   savedUsd: number; savedPct: number; wastedUsd: number
   pluginSavedTokens: number; pluginSavedLowUsd: number; pluginSavedHighUsd: number
   inputPer1M: number; outputPer1M: number
@@ -61,7 +62,7 @@ export type Session = {
   stall: 'none' | 'suspect' | 'stalled' | 'spinning'
 }
 
-export type IndexedSource = { id: string; title: string; bytes: number; chunks: number }
+export type IndexedSource = { id: string; title: string; kind?: string; bytes: number; chunks: number }
 export type PerformanceTurn = {
   stepIndex: number
   at: number

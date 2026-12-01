@@ -4,18 +4,29 @@ export type { CurrencyMode } from './protocol'
 
 // Order follows the upstream profile matching, with the price variants first.
 const prices: [RegExp, number, number, number, number?][] = [
+  [/claude[-_ ]?fable[-_ ]?5[-_.]?2(?!\d)/i, 8, 40, .975, 1.25],
+  [/(?:claude|orchestrator)[-_ ]?opus[-_ ]?5[-_.]?5(?!\d)/i, 4, 20, .95, 1.25],
+  [/claude[-_ ]?sonnet[-_ ]?5[-_.]?5(?!\d)/i, 2, 10, .95, 1.25],
+  [/claude[-_ ]?haiku[-_ ]?5[-_.]?5(?!\d)/i, .1, .5, .9, 1.25],
   [/claude.*haiku/i, 1, 5, .9, 1.25],
-  [/claude.*opus.*(?<!\d)4[._-][56](?!\d)|claude.*(?<!\d)4[._-][56](?!\d).*opus/i, 5, 25, .9, 1.25],
+  [/claude.*opus.*(?<!\d)4[._-]?[5-8](?!\d)|claude.*(?<!\d)4[._-]?[5-8](?!\d).*opus|claude[-_ ]?opus[-_ ]?5\b/i, 5, 25, .9, 1.25],
   [/claude.*opus/i, 15, 75, .9, 1.25],
   [/claude/i, 3, 15, .9, 1.25],
-  [/gemini.*flash/i, .30, 2.50, .9],
-  [/(?:^|[-_/\s.])(?:carbon|argon)(?=$|[-_/\s.\d])/i, 4, 20, .95],
+  [/(?:^|[-_/\s.])(?:carbon|argon)(?=$|[-_/\s.\d])|^gemini-pro-orchestrator$/i, 4, 20, .95],
   [/(?:^|[-_/\s.])neon(?=$|[-_/\s.\d])/i, 3, 15, .95],
-  [/(?:^|[-_/\s.])hydrogen(?=$|[-_/\s.\d])/i, 1.50, 7.50, .95],
+  [/(?:^|[-_/\s.])hydrogen(?=$|[-_/\s.\d])|^gemini-flash-worker-agy$/i, 1.50, 7.50, .95],
+  [/(?:^|[-_/\s.])helix(?=$|[-_/\s.\d])/i, .3, 2.5, .95],
+  [/^(?=.*low).*gemini[-_ ]?3\.[678][-_ ]?flash/i, .3, 2.5, .9],
+  [/gemini[-_ ]?3\.[678][-_ ]?flash/i, .75, 3.75, .9],
+  [/gemini[-_ ]?3\.5[-_ ]?flash[-_ ]?lite/i, .3, 2.5, .9],
+  [/gemini[-_ ]?3\.5[-_ ]?flash/i, 1.5, 9, .9],
+  [/gemini[-_ ]?2\.5[-_ ]?flash[-_ ]?lite/i, .1, .4, .9],
+  [/gemini.*flash/i, .3, 2.5, .9],
   [/gemini[-_/\s]?4(?:\.\d+)?(?!\d)/i, 2, 12, .95],
   [/gemini[-_/\s]?3(?:\.\d+)?(?!\d)/i, 2, 12, .9],
   [/gemini[-_/\s]?(?:2(?:\.\d+)?|1\.5)(?!\d)/i, 1.25, 10, .75],
   [/gemini/i, 2, 12, .9],
+  [/gpt[-_]?5\.4(?!\d)/i, 2.5, 15, .9],
   [/gpt[-_]?5(?:\.\d+)?(?!\d)/i, 1.25, 10, .9],
   [/gpt[-_]?4\.1(?!\d)/i, 2, 8, .75],
   [/gpt[-_]?4o(?![a-z0-9])/i, 2.50, 10, .50],
@@ -36,6 +47,11 @@ const discount = (value: unknown) => {
   return n !== undefined && n <= 1 ? n : undefined
 }
 const tokens = (value: unknown) => nonnegative(typeof value === 'string' ? Number(value) : value) ?? 0
+
+function isHighReasoningModel(model: string): boolean {
+  if (/(?:^|[-_/\s(])(?:low|medium|med|minimal)(?:$|[-_/\s)])/i.test(model)) return false
+  return /(?:^|[-_/\s(])(?:high|xhigh)(?:$|[-_/\s)])|thinking|(?:^|[-_/\s(])o[134](?:$|[-_/\s.)])|deepseek[-_/\s]?r1|(?:^|[-_/\s(])(?:opus|fable)(?:$|[-_/\s).\d])|gemini[-_/\s]?4(?:[-_/\s.])?(?:carbon|argon|neon)(?:$|[-_/\s.\d])|orchestrator[-_/\s._]*neon/i.test(model)
+}
 
 export function computeCost(
   diag: Record<string, unknown>, scope: Scope, performance: Pick<PerformanceSummary, 'totalOutputTokens' | 'totalThinkingTokens'>,
@@ -89,6 +105,9 @@ export function computeCost(
   const thinkingTokens = tokens(diag.thinkingTokensTotal) || (scope === 'conversation' ? performance.totalThinkingTokens : 0)
   const outputUsd = outputTokens * outputPer1M / million
   const totalUsd = inputTotalUsd + outputUsd
+  const thinkingUsd = thinkingTokens * outputPer1M / million
+  const thinkingCostSharePct = totalUsd > 0 && thinkingUsd > 0 ? Math.min(100, thinkingUsd / totalUsd * 100) : 0
+  const thinkingBurn = scope === 'conversation' && thinkingTokens >= 30_000 && thinkingCostSharePct >= 60 && isHighReasoningModel(model)
   const pluginSavedTokens = tokens(savedTokens)
   const freshInputTokens = uncachedInputTokens + cacheWriteTokens
   const replayTurns = freshInputTokens > 0 && cacheReadTokens > 0
@@ -99,7 +118,7 @@ export function computeCost(
     available: totalInputAll + outputTokens > 0 || totalUsd > 0 || savedUsd > 0 || wastedUsd > 0,
     uncachedInputTokens, cacheReadTokens, cacheWriteTokens, outputTokens, thinkingTokens,
     uncachedInputUsd: split(uncached), cacheReadUsd: split(read), cacheWriteUsd: split(write),
-    inputTotalUsd, outputUsd, totalUsd, savedUsd, savedPct, wastedUsd,
+    inputTotalUsd, outputUsd, totalUsd, thinkingUsd, thinkingCostSharePct, thinkingBurn, savedUsd, savedPct, wastedUsd,
     pluginSavedTokens, pluginSavedLowUsd, pluginSavedHighUsd, inputPer1M, outputPer1M, pricingBasis
   }
 }

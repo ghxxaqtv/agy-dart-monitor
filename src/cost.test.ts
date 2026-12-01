@@ -7,12 +7,22 @@ const near = (actual: number, expected: number) => assert.ok(Math.abs(actual - e
 
 test('matches reference prices, cache discounts and write multipliers for supported models', () => {
   const cases = [
+    ['claude-fable-5.2', 8, 40, .975, 1.25], ['claude-opus-5.5', 4, 20, .95, 1.25],
+    ['orchestrator-opus-5.5', 4, 20, .95, 1.25], ['claude-opus-5', 5, 25, .9, 1.25],
+    ['claude-opus-4.7', 5, 25, .9, 1.25], ['claude-opus-4.8', 5, 25, .9, 1.25],
+    ['claude-sonnet-5.5', 2, 10, .95, 1.25], ['claude-haiku-5.5', .1, .5, .9, 1.25],
     ['claude-opus-4-5', 5, 25, .9, 1.25], ['claude_opus_4_5_thinking', 5, 25, .9, 1.25], ['claude-4.6-opus', 5, 25, .9, 1.25],
     ['claude-opus-4', 15, 75, .9, 1.25], ['claude-haiku-4.5', 1, 5, .9, 1.25],
     ['Claude Sonnet', 3, 15, .9, 1.25], ['claude-1m', 3, 15, .9, 1.25],
     ['gemini-4-flash', .3, 2.5, .9, 1], ['gemini-4-carbon', 4, 20, .95, 1],
     ['models/argon.2', 4, 20, .95, 1], ['Gemini 4 Neon (High)', 3, 15, .95, 1], ['hydrogen', 1.5, 7.5, .95, 1],
     ['gemini-4_512k', 2, 12, .95, 1], ['gemini-3.5', 2, 12, .9, 1],
+    ['gemini-pro-orchestrator', 4, 20, .95, 1], ['gemini-flash-worker-agy', 1.5, 7.5, .95, 1],
+    ['helix', .3, 2.5, .95, 1], ['gemini-3.6-flash-low', .3, 2.5, .9, 1],
+    ['gemini-3.6-flash', .75, 3.75, .9, 1], ['gemini-3.7-flash', .75, 3.75, .9, 1],
+    ['gemini-3.8-flash', .75, 3.75, .9, 1], ['gemini-3.5-flash', 1.5, 9, .9, 1],
+    ['gemini-3.5-flash-lite', .3, 2.5, .9, 1], ['gemini-2.5-flash-lite', .1, .4, .9, 1],
+    ['gemini-2.5-flash', .3, 2.5, .9, 1], ['gpt-5.4', 2.5, 15, .9, 1],
     ['gemini-2.5-pro', 1.25, 10, .75, 1], ['gemini-2', 1.25, 10, .75, 1],
     ['gemini-1.5', 1.25, 10, .75, 1], ['gemini-pro', 2, 12, .9, 1],
     ['gpt-5_mini', 1.25, 10, .9, 1], ['gpt-4.1-mini', 2, 8, .75, 1],
@@ -49,6 +59,8 @@ test('scales input components to authoritative upstream cost and counts inclusiv
   near(cost.cacheReadUsd, .8)
   near(cost.cacheWriteUsd, 8)
   near(cost.totalUsd, 12.815)
+  near(cost.thinkingUsd, .0125)
+  near(cost.thinkingCostSharePct, .0125 / 12.815 * 100)
   assert.equal(cost.thinkingTokens, 500)
   assert.equal(cost.outputTokens, 600)
   assert.equal(cost.savedUsd, -1)
@@ -63,6 +75,28 @@ test('scales input components to authoritative upstream cost and counts inclusiv
   for (const field of ['estimatedInputCostUsd', 'estimatedSavedUsd', 'estimatedWastedUsd']) {
     assert.ok(computeCost({ [field]: 1 }, 'conversation', emptyPerformance).available)
   }
+})
+
+test('flags high reasoning only for conversations meeting both thinking thresholds', () => {
+  const diag = { currentModel: 'claude-opus-5.5', thinkingTokensTotal: 30_000, outputTokensTotal: 50_000 }
+  const cost = computeCost(diag, 'conversation', emptyPerformance)
+  assert.equal(cost.totalUsd, 1)
+  assert.equal(cost.thinkingUsd, .6)
+  assert.equal(cost.thinkingCostSharePct, 60)
+  assert.equal(cost.thinkingBurn, true)
+  for (const override of [{ thinkingTokensTotal: 29_999, outputTokensTotal: 29_999 }, { outputTokensTotal: 50_001 },
+    { estimatedInputCostUsd: .01 }, { currentModel: 'claude-sonnet' }, { currentModel: 'claude-opus-5.5 (low)' },
+    { currentModel: 'thinking/medium' }, { currentModel: 'o3-med' }, { currentModel: 'fable_minimal' }]) {
+    assert.equal(computeCost({ ...diag, ...override }, 'conversation', emptyPerformance).thinkingBurn, false)
+  }
+  for (const scope of ['app', 'global'] as const) {
+    assert.equal(computeCost(diag, scope, emptyPerformance).thinkingBurn, false)
+  }
+  for (const currentModel of ['model-high', 'gpt-5.4 (xhigh)', 'thinking', 'openai/o4', 'deepseek-r1',
+    'claude-fable-5.2', 'Gemini 4 Argon', 'orchestrator.neon']) {
+    assert.equal(computeCost({ ...diag, currentModel, outputTokensTotal: 30_000 }, 'conversation', emptyPerformance).thinkingBurn, true, currentModel)
+  }
+  assert.equal(emptyCost.thinkingCostSharePct, 0)
 })
 
 test('infers blended pricing for app and global scopes with aggregate baseline data', () => {

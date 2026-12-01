@@ -48,7 +48,7 @@ try {
   const routes = new Map()
   mod.registerSidecarRoutes(
     { config: {}, api: (route, handler) => routes.set(route, handler) },
-    { safetyAuditOptions: { disableDesktopNotify: true, persistState: false } }
+    { safetyAuditOptions: { disableDesktopNotify: true, disableRemoteNotify: true, persistState: false } }
   )
 
   for (const route of REQUIRED_ROUTES) {
@@ -75,7 +75,7 @@ try {
   const db = new DatabaseSync(doctor.dbPath, { readOnly: true, timeout: 1000 })
   try {
     const cols = new Set(db.prepare('PRAGMA table_info(sources)').all().map(c => c.name))
-    for (const col of ['id', 'label', 'bytes_total', 'chunk_count', 'created_ts', 'session_id', 'origin_session_id']) {
+    for (const col of ['id', 'label', 'kind', 'bytes_total', 'chunk_count', 'created_ts', 'session_id', 'origin_session_id']) {
       assert.ok(cols.has(col), `SQLite table "sources" missing column: ${col}`)
     }
   } finally {

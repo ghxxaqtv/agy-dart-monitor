@@ -361,6 +361,8 @@ test('shows collapsed cost totals, expands the breakdown and toggles USD/CNY in-
     assert.match(usdTree, /Cache read.*\$0\.06 · 200,000/)
     assert.match(usdTree, /Cache write.*\$0\.04 · 10,000/)
     assert.match(usdTree, /Output \/ Thinking.*\$0\.02 · 1,500 \(500 thinking\)/)
+    assert.match(usdTree, /Thinking cost.*\$0\.0075 · 1\.8%.*neutral/)
+    assert.equal(view.find({ type: 'Callout', label: 'High Thinking Cost' }), null)
     assert.match(usdTree, /Saved by cache.*\$0\.50 · 54%.*success/)
     assert.match(usdTree, /Saved by plugin.*~\$0\.0061–\$0\.0073 · 2,048.*success/)
     assert.match(usdTree, /Est\. without plugin.*~\$0\.43/)
@@ -374,6 +376,7 @@ test('shows collapsed cost totals, expands the breakdown and toggles USD/CNY in-
     assert.equal(view.find(section)?.props.description, '~¥3.36')
     assert.ok(requests >= 1)
     const cnyTree = JSON.stringify(view.tree())
+    assert.match(cnyTree, /Thinking cost.*¥0\.06 · 1\.8%/)
     assert.match(cnyTree, /Uncached input.*¥2\.40 · 100,000/)
     assert.match(cnyTree, /Saved by plugin.*~¥0\.05–¥0\.06 · 2,048/)
     assert.match(cnyTree, /1 USD = 8 CNY/)
@@ -393,6 +396,35 @@ test('shows collapsed cost totals, expands the breakdown and toggles USD/CNY in-
     assert.ok(view.find({ text: 'No token usage recorded yet.' }))
   } finally {
     await dispose(view)
+  }
+})
+
+test('labels high thinking costs and Memory Bank sources in both panel languages', async () => {
+  const cost = computeCost({ currentModel: 'claude-opus-5.5', thinkingTokensTotal: 30_000, outputTokensTotal: 50_000 },
+    'conversation', emptyPerformance)
+  const sources = [...snapshot.sources, { id: 'memory-1', title: 'Preferences', kind: 'memory', bytes: 8192, chunks: 2 }]
+  for (const [locale, sectionLabel, cue, warning, rowLabel, advice, tabLabel, memory, chunks] of [
+    ['en', 'Estimated Cost', 'High thinking', 'High Thinking Cost', 'Thinking cost', 'lighter model', 'Monitor sections', 'Memory Bank', '2 chunks'],
+    ['zh-CN', '费用估算', '高推理占比', '高推理成本占比', '推理费用', '更轻量的模型', '监控页面', '记忆库', '2 个分片']
+  ]) {
+    const view = await mount(panel, { host: mockHost({ settings: { locale, currency: 'USD' }, requests: {
+      'monitor.snapshot': { ...snapshot, cost, sources }, 'monitor.quota': noQuota, 'monitor.checkVersion': idleVersion,
+      'monitor.exchangeRate': fallbackFx
+    } }) })
+    try {
+      const section = { type: 'Collapsible', label: sectionLabel }
+      assert.equal(view.find(section)?.props.defaultOpen, false)
+      assert.equal(view.find(section)?.props.description, '~$1.00 · ' + cue)
+      await view.toggle(section)
+      const callout = view.find({ type: 'Callout', label: warning })
+      assert.equal(callout?.props.tone, 'warning')
+      assert.match(JSON.stringify(callout), /30,000.*\$0\.60.*60%/)
+      assert.ok(JSON.stringify(callout).includes(advice))
+      assert.match(JSON.stringify(view.tree()), new RegExp(rowLabel + '.*\\$0\\.60 · 60%.*warning'))
+      await view.select({ label: tabLabel }, 'search')
+      assert.equal(view.find({ label: 'Workspace notes' })?.props.description, '8 KiB · ' + chunks)
+      assert.equal(view.find({ label: 'Preferences' })?.props.description, memory + ' · 8 KiB · ' + chunks)
+    } finally { await dispose(view) }
   }
 })
 

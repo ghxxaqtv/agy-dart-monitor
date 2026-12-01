@@ -459,14 +459,22 @@ function EstimatedCost({ cost }: { cost: CostSummary }) {
   const moneyRange = (low: number, high: number) => formatMoneyRange(low, high, mode, usdToCny)
   const usage = (usd: number, tokens: number) => money(usd) + ' · ' + count(tokens)
   const total = cost.available ? '~' + money(cost.totalUsd) : '—'
+  const thinkingCost = money(cost.thinkingUsd) + ' · ' + pct(cost.thinkingCostSharePct)
   const thinking = cost.thinkingTokens > 0
     ? l(' (' + count(cost.thinkingTokens) + ' thinking)', '（含推理 ' + count(cost.thinkingTokens) + '）') : ''
   const basis = cost.pricingBasis === 'estimated' ? l(' (blended estimate)', '（混合估算）')
     : cost.pricingBasis === 'fallback' ? l(' (default pricing)', '（默认定价）') : ''
   const price = (usd: number) => '$' + usd.toLocaleString(language(), { maximumFractionDigits: 2 })
   return (
-    <Collapsible title={l('Estimated Cost', '费用估算')} description={total} defaultOpen={false}>
+    <Collapsible title={l('Estimated Cost', '费用估算')} defaultOpen={false}
+      description={cost.thinkingBurn ? total + ' · ' + l('High thinking', '高推理占比') : total}>
       {cost.available ? <Stack gap="xs">
+        {cost.thinkingBurn && <Callout tone="warning" title={l('High Thinking Cost', '高推理成本占比')}>
+          <Text size="xs">{count(cost.thinkingTokens) + l(' thinking tokens', ' 个推理词元') + ' · ' + money(cost.thinkingUsd) +
+            l(' · ', ' · 占总费用的 ') + pct(cost.thinkingCostSharePct) +
+            l(' of total cost. After planning, try lower effort or a lighter model for routine coding.',
+              '。完成规划后，可降低推理强度或使用更轻量的模型处理常规编码。')}</Text>
+        </Callout>}
         <Row gap="xs" wrap align="center" justify="between">
           <Text size="xs" muted>{l('Currency', '显示币种')}</Text>
           <Row gap="xs">
@@ -481,6 +489,8 @@ function EstimatedCost({ cost }: { cost: CostSummary }) {
           ...(cost.cacheWriteTokens > 0 || cost.cacheWriteUsd > 0
             ? [{ label: l('Cache write', '缓存写入'), value: usage(cost.cacheWriteUsd, cost.cacheWriteTokens) }] : []),
           { label: l('Output / Thinking', '输出 / 推理'), value: usage(cost.outputUsd, cost.outputTokens) + thinking },
+          ...(cost.thinkingTokens > 0 ? [{ label: l('Thinking cost', '推理费用'), value: thinkingCost,
+            tone: cost.thinkingBurn ? 'warning' as const : 'neutral' as const }] : []),
           { label: l('Saved by cache', '缓存节省'), value: money(cost.savedUsd) + ' · ' + pct(cost.savedPct),
             tone: cost.savedUsd > 0 ? 'success' : 'neutral' },
           { label: l('Saved by plugin', '插件节省'),
@@ -681,7 +691,8 @@ function Search({ data }: { data: MonitorSnapshot }) {
         {data.sources.length ? <List label={l('Indexed Sources', '索引源')}>
           {data.sources.map(source => (
             <ListItem key={source.id} title={source.title} disabled={disabled} current={inspected?.sourceId === source.id}
-              description={bytes(source.bytes) + ' · ' + count(source.chunks) + l(' chunks', ' 个分片')}
+              description={(source.kind === 'memory' ? l('Memory Bank', '记忆库') + ' · ' : '') +
+                bytes(source.bytes) + ' · ' + count(source.chunks) + l(' chunks', ' 个分片')}
               onPress={() => inspectSource(source.id)} />
           ))}
         </List> : <Text muted>{l('No indexed sources in this scope.', '当前范围没有索引源。')}</Text>}

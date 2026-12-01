@@ -1,8 +1,12 @@
 
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { mock } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
-import { bindRoutes, workspaceConversation } from './agy-dart-bridge'
+import { bindRoutes, openBridge, workspaceConversation } from './agy-dart-bridge'
 import { fallbackExchangeRate, FX_TTL_MS } from './exchange-rate'
 import { emptyPerformance, normalizeHandoff, normalizeSearch, normalizeSnapshot, type Row } from './normalize'
 import type { AntigravityQuota, ExchangeRate, PerformanceSummary, PerformanceTurn } from './protocol'
@@ -35,14 +39,49 @@ const focus = {
   ] }
 }
 
+test('opens the companion bridge with silent notifications and reads the indexed source kind', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-bridge-'))
+  try {
+    const folder = join(root, 'sidecars', 'dashboard')
+    const dbPath = join(root, 'context.db')
+    await mkdir(folder, { recursive: true })
+    await writeFile(join(folder, 'server.mjs'), `
+      let watchdog
+      export function getWatchdogMonitor(options) { watchdog = options }
+      export function registerSidecarRoutes(app, { safetyAuditOptions }) {
+        app.api('/api/doctor', () => ({ dbPath: ${JSON.stringify(dbPath)} }))
+        app.api('/api/options', () => ({
+          safetyAuditOptions, desktop: watchdog.notifyFn(), remote: watchdog.remoteNotifyFn()
+        }))
+      }
+    `)
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec("CREATE TABLE sources (id, label, kind, bytes_total, chunk_count, created_ts);" +
+        "INSERT INTO sources VALUES ('source', 'Notes', 'memory', 80, 1, 0)")
+    } finally { db.close() }
+    const bridge = await openBridge(root, false)
+    try {
+      assert.deepEqual(await bridge.request('options'), {
+        safetyAuditOptions: { disableDesktopNotify: true, disableRemoteNotify: true, persistState: false },
+        desktop: { ok: false }, remote: { ok: false }
+      })
+      const sources = await bridge.listSources('global', { sourcesCount: 1 })
+      const snapshot = normalizeSnapshot({ scope: 'global', pluginPath: root, requestedConversationId: '', conversationId: '', sources })
+      assert.deepEqual(snapshot.sources, [{ id: 'source', title: 'Notes', kind: 'memory', bytes: 80, chunks: 1 }])
+    } finally { await bridge.close() }
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
 test('dispatches the sidecar adapter and normalizes route data through the worker', async () => {
   const calls: { route: string; body: Row }[] = []
   let closed = 0
   let paused = false
   let cutoff = 46080
   const request = bindRoutes({
-    registerSidecarRoutes(app) {
+    registerSidecarRoutes(app, options) {
       assert.deepEqual(app.config, {})
+      assert.deepEqual(options?.safetyAuditOptions, { disableDesktopNotify: true, disableRemoteNotify: true, persistState: true })
       const add = (route: string, data: (input: Row) => unknown) => app.api('/api/' + route, input => {
         calls.push({ route, body: input })
         return data(input)
@@ -204,7 +243,7 @@ test('bounds every preview and snapshot payload', () => {
     id: escaped, conversationId: 's'.repeat(120) + i, label: escaped, convTitle: escaped,
     workspaceLabel: escaped, phase: escaped, triggerTool: escaped, reason: escaped, ts: escaped,
     model: escaped, turn: large, ctxTokens: large, hitRate: large, bytes_total: large, chunk_count: large,
-    labelEn: escaped, labelZh: escaped
+    labelEn: escaped, labelZh: escaped, kind: escaped
   }))
   const snapshot = normalizeSnapshot({
     scope: 'global', pluginPath: escaped, requestedConversationId: '', conversationId: '', error: escaped, version: escaped,
@@ -221,7 +260,13 @@ test('bounds every preview and snapshot payload', () => {
   assert.equal(snapshot.sessions.length, 20)
   assert.equal(snapshot.safety.heavyEvents.length, 10)
   assert.equal(snapshot.sources.length, 25)
-  assert.ok(Buffer.byteLength(JSON.stringify(snapshot)) < 40 * 1024)
+  const snapshotBytes = Buffer.byteLength(JSON.stringify(snapshot))
+  assert.ok(snapshotBytes < 40 * 1024, String(snapshotBytes))
+  const labelEn = 'Review each command before running it. '.repeat(7).trim()
+  const labelZh = '请先检查命令再执行。'.repeat(12)
+  const report = normalizeSnapshot({ scope: 'conversation', pluginPath: '', requestedConversationId: '', conversationId: id,
+    safety: { actions: [...many.slice(0, 3), { labelEn, labelZh }] } })
+  assert.deepEqual(report.safety.guidance[3], { en: labelEn, zh: labelZh })
   assert.equal(normalizeSearch({ hits: many.map(r => ({ ...r, snippet: huge })) }).hits.length, 30)
   assert.ok(Buffer.byteLength(normalizeHandoff({ markdown: huge }).markdown) < 16 * 1024)
 })
