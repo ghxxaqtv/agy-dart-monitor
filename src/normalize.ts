@@ -1,6 +1,7 @@
 
 import type { CacheWarmth, DoctorResponse, HandoffResponse, MonitorSnapshot, PerformanceSummary, SafetySeverity, Scope, SearchResponse, Session, SourceChunksResponse, UpstreamAutoUpdate, UpstreamUpdateResult, UpstreamVersionInfo } from './protocol'
 import { computeCost } from './cost'
+import { isGreetingMode, type HandoffGreeting } from './protocol'
 
 export type Row = Record<string, unknown>
 
@@ -77,18 +78,34 @@ function snapshotText(value: unknown, max = 128): string {
   return Buffer.byteLength(JSON.stringify(clean)) <= max + 2 ? clean : text(clean, Math.floor(max / 2))
 }
 
+export function normalizeGreeting(value: unknown): HandoffGreeting | undefined {
+  const { mode, custom, source } = row(value)
+  if (isGreetingMode(mode) && typeof custom === 'string' && (source === 'default' || source === 'sqlite')) {
+    return { mode, custom: snapshotText(custom, 120), source }
+  }
+}
+
 export function normalizeSnapshot({
-  pluginPath, scope, requestedConversationId, conversationId, stats = {}, diag = {},
+  pluginPath, scope, requestedConversationId, conversationId, workspaceId = '', workspaceName = '',
+  matchesWorkspace, stats = {}, diag = {},
   watchdog = {}, safety = {}, sources = [], performance = emptyPerformance,
   version = '', installed = true, error, now = Date.now()
 }: {
   pluginPath: string; scope: Scope; requestedConversationId: string; conversationId: string
+  workspaceId?: string; workspaceName?: string; matchesWorkspace?: (sessionCwd: string) => boolean
   stats?: Row; diag?: Row; watchdog?: Row; safety?: Row; sources?: Row[]; version?: string
   performance?: PerformanceSummary; installed?: boolean; error?: string; now?: number
 }): MonitorSnapshot {
   const selected = [row(watchdog.current), ...rows(watchdog.sessions, 20)]
     .find(s => conversation(s.conversationId) === conversationId && conversationId)
-  const windowTokens = num(row(diag.modelProfile).windowTokens) || num(selected?.windowTokens)
+  const profile = row(diag.modelProfile)
+  const windowTokens = num(profile.windowTokens) || num(selected?.windowTokens)
+  const reservedOutputTokens = num(profile.reservedOutputTokens)
+  const effectiveWindowTokens = num(profile.effectiveInputWindowTokens)
+  const hasReservation = reservedOutputTokens > 0 && effectiveWindowTokens > 0 && effectiveWindowTokens < windowTokens
+  const unreportedTurns = num(diag.unreportedCacheTurns)
+  const reportedTurns = num(diag.reportedCacheTurns)
+  const handoffGreeting = normalizeGreeting(watchdog.handoffGreeting)
   const tokens = num(diag.currentContextTokens) || num(selected?.contextTokens)
   const expiry = expiryFor(diag)
   const cacheWarmth = warmth(diag.ttlStatus, expiry, now)
@@ -107,14 +124,23 @@ export function normalizeSnapshot({
     const ka = row(watchdog.ttlKeepalive)
     const knownExpiry = sessionExpiry || (id === ka.conversationId ? num(ka.estimatedExpireTs) : 0)
     const sessionCache = s.ttlStatus ?? s.cacheTemperature
+    const sessionCwd = typeof s.cwd === 'string' ? s.cwd.trim() : ''
+    const inWorkspace = matchesWorkspace && sessionCwd ? matchesWorkspace(sessionCwd) : undefined
     sessions.push({
       id, title: snapshotText(s.convTitle, 100) || id, workspace: snapshotText(s.workspaceLabel, 64),
       phase: snapshotText(s.phase, 32),
       contextPct: num(s.windowTokens) > 0 ? contextPercent(num(s.contextTokens), num(s.windowTokens)) : null,
       cache: id === conversationId && diag.transcriptFound === true ? cacheWarmth
         : knownExpiry || sessionCache ? warmth(sessionCache, knownExpiry, now) : null,
-      stall
+      stall,
+      ...(inWorkspace === undefined ? {} : { inWorkspace })
     })
+  }
+  if (matchesWorkspace) {
+    sessions.sort((a, b) =>
+      Number(b.stall !== 'none') - Number(a.stall !== 'none') ||
+      Number(b.inWorkspace === true) - Number(a.inWorkspace === true)
+    )
   }
 
   const composition = row(diag.contextComposition)
@@ -135,16 +161,25 @@ export function normalizeSnapshot({
   return {
     installed, pluginPath: snapshotText(pluginPath, 1024), ...(error ? { error: snapshotText(error, 500) } : {}),
     scope, requestedConversationId, conversationId, version: snapshotText(stats.version) || snapshotText(version),
+    ...(workspaceId ? { workspaceId: snapshotText(workspaceId, 160) } : {}),
+    ...(workspaceName ? { workspaceName: snapshotText(workspaceName, 64) } : {}),
     protection: {
       active: installed && stats.isPaused !== true,
       cliFilter: installed && stats.cliFilterEnabled !== false,
       readDedup: installed && stats.readDedupEnabled !== false,
       cutoffBytes: stats.cutoffBytes === undefined ? 45 * 1024 : num(stats.cutoffBytes)
     },
-    context: { tokens, windowTokens, percent: contextPercent(tokens, windowTokens), model: snapshotText(diag.currentModel) || snapshotText(row(diag.modelProfile).id) || snapshotText(selected?.model) },
+    ...(handoffGreeting ? { handoffGreeting } : {}),
+    context: {
+      tokens, windowTokens, ...(hasReservation ? { effectiveWindowTokens, reservedOutputTokens } : {}),
+      percent: contextPercent(tokens, hasReservation ? effectiveWindowTokens : windowTokens),
+      model: snapshotText(diag.currentModel) || snapshotText(profile.id) || snapshotText(selected?.model)
+    },
     cache: {
       warmth: cacheWarmth, estimatedExpireTs: expiry,
-      hitRatePct: percent(num(diag.weightedHitRate) * 100),
+      hitRatePct: unreportedTurns > 0 && reportedTurns === 0 ? null : percent(num(diag.weightedHitRate) * 100),
+      ...(unreportedTurns > 0 ? { unreportedTurns } : {}),
+      ...(diag.reportedCacheTurns === undefined ? {} : { reportedTurns }),
       tailReprocessTokens: num(keepalive.tailReprocessTokens) || num(wdKeepalive.tailReprocessTokens),
       shortGapColdCount: num(shortGap.count),
       shortGapChurn: shortGap.recentChurn === true,
@@ -165,7 +200,8 @@ export function normalizeSnapshot({
       const stepIndex = typeof t.stepIndex === 'number' && Number.isFinite(t.stepIndex) ? t.stepIndex : undefined
       return {
         turn: num(t.turn), ...(stepIndex === undefined ? {} : { stepIndex }),
-        tokens: num(t.ctxTokens), hitRatePct: percent(num(t.hitRate) * 100),
+        tokens: num(t.ctxTokens), hitRatePct: t.cacheReadReported === false || t.hitRate === null ? null : percent(num(t.hitRate) * 100),
+        ...(typeof t.cacheReadReported === 'boolean' ? { cacheReadReported: t.cacheReadReported } : {}),
         tool: snapshotText(t.triggerTool, 48), bust: t.isBust === true
       }
     }),
@@ -264,7 +300,12 @@ export function normalizeHandoff(data: Row): HandoffResponse {
 
 export function normalizeDoctor(data: Row, pluginPath: string, version: string): DoctorResponse {
   const health = row(data.storageHealth)
+  const loop = row(data.eventLoop)
   return {
+    ...(Object.keys(loop).length ? { eventLoop: {
+      p50Ms: num(loop.p50Ms), p95Ms: num(loop.p95Ms), maxMs: num(loop.maxMs),
+      lastSlowPhase: text(loop.lastSlowPhase), lastSlowMs: num(loop.lastSlowMs), lastSlowAt: text(loop.lastSlowAt, 48)
+    } } : {}),
     status: text(data.status, 80) || 'Unknown', healthy: data.allOk === true,
     sqliteVersion: text(data.sqliteVersion, 48), schemaVersion: text(String(data.schemaVersion ?? ''), 48),
     dbSizeBytes: num(health.dbSizeBytes ?? data.dbSizeBytes), walSizeBytes: num(health.walSizeBytes ?? data.walSizeBytes),

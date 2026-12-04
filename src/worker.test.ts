@@ -6,9 +6,9 @@ import { DatabaseSync } from 'node:sqlite'
 import { mock } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
-import { bindRoutes, openBridge, workspaceConversation } from './agy-dart-bridge'
+import { bindRoutes, openBridge, supportsUpdateSource, workspaceConversation } from './agy-dart-bridge'
 import { fallbackExchangeRate, FX_TTL_MS } from './exchange-rate'
-import { emptyPerformance, normalizeHandoff, normalizeSearch, normalizeSnapshot, type Row } from './normalize'
+import { emptyPerformance, normalizeDoctor, normalizeHandoff, normalizeSearch, normalizeSnapshot, type Row } from './normalize'
 import type { AntigravityQuota, ExchangeRate, PerformanceSummary, PerformanceTurn } from './protocol'
 import * as main from './worker'
 
@@ -134,6 +134,9 @@ test('dispatches the sidecar adapter and normalizes route data through the worke
     assert.equal(snapshot.installed, true)
     assert.equal(snapshot.conversationId, id)
     assert.equal(snapshot.context.percent, 18)
+    assert.equal(snapshot.context.effectiveWindowTokens, undefined)
+    assert.equal(snapshot.cache.unreportedTurns, undefined)
+    assert.equal(snapshot.handoffGreeting, undefined)
     assert.equal(snapshot.cache.warmth, 'warm')
     assert.equal(snapshot.cache.hitRatePct, 87)
     assert.equal(snapshot.cache.shortGapColdCount, 3)
@@ -164,6 +167,7 @@ test('dispatches the sidecar adapter and normalizes route data through the worke
     assert.equal(calls.find(call => call.route === 'handoff')?.body.includeSafety, true)
     const doctor = await worker.request('monitor.doctor', {})
     assert.equal(doctor.healthy, true)
+    assert.equal(doctor.eventLoop, undefined)
     assert.equal(doctor.schemaVersion, '4')
     assert.equal(doctor.walSizeBytes, 2048)
     assert.equal(doctor.reclaimableBytes, 1024)
@@ -191,6 +195,70 @@ test('dispatches the sidecar adapter and normalizes route data through the worke
     main.setPerformanceReaderForTesting()
   }
   assert.equal(closed, 1)
+})
+
+test('uses the effective input window and distinguishes unreported cache reads from measured misses', () => {
+  const base = { scope: 'conversation' as const, requestedConversationId: '', conversationId: id, pluginPath: '' }
+  const diag = {
+    currentContextTokens: 372_000, modelProfile: { windowTokens: 1_000_000, reservedOutputTokens: 256_000, effectiveInputWindowTokens: 744_000 },
+    unreportedCacheTurns: 2, reportedCacheTurns: 0, weightedHitRate: 0,
+    recentTurns: [{ cacheReadReported: false, hitRate: 0 }, { hitRate: null }]
+  }
+  const missing = normalizeSnapshot({ ...base, diag })
+  assert.deepEqual(missing.context, { tokens: 372_000, windowTokens: 1_000_000, reservedOutputTokens: 256_000,
+    effectiveWindowTokens: 744_000, percent: 50, model: '' })
+  assert.equal(missing.cache.hitRatePct, null)
+  assert.equal(missing.cache.unreportedTurns, 2)
+  assert.equal(missing.cache.reportedTurns, 0)
+  assert.deepEqual(missing.recentTurns.map(t => [t.hitRatePct, t.cacheReadReported]), [[null, false], [null, undefined]])
+  assert.match(main.statusFor(missing).tooltip, /Context: 372,000 \/ 744,000 tokens\nKV cache: Cold · hit rate unreported/)
+  const mixed = normalizeSnapshot({ ...base, diag: { ...diag, reportedCacheTurns: 1, weightedHitRate: .3,
+    recentTurns: [{ cacheReadReported: true, hitRate: 0 }] } })
+  assert.equal(mixed.cache.hitRatePct, 30)
+  assert.equal(mixed.cache.reportedTurns, 1)
+  assert.equal(mixed.recentTurns[0]?.hitRatePct, 0)
+  assert.match(main.statusFor(mixed).tooltip, /30\.0% hit rate/)
+})
+
+test('persists validated greetings and refreshes the snapshot even without a selected conversation', async () => {
+  const actions: Row[] = []
+  let greeting: Row = { mode: 'baby', custom: '', source: 'default' }
+  main.setBridgeFactoryForTesting(async () => ({
+    version: '1.13.2', close() {}, listSources: async () => [],
+    async request(route, body = {}) {
+      if (route === 'watchdog/action') {
+        actions.push(body)
+        greeting = { mode: body.mode, custom: body.custom ?? greeting.custom, source: 'sqlite' }
+      }
+      return route.startsWith('watchdog') ? { handoffGreeting: greeting } : {}
+    }
+  }))
+  const worker = await mountWorker(main, { host: mockHost() })
+  try {
+    assert.deepEqual((await worker.request('monitor.snapshot', {})).handoffGreeting, greeting)
+    const custom = await worker.request('monitor.setHandoffGreeting', { mode: 'custom', custom: '小伙伴' })
+    assert.deepEqual(custom, { mode: 'custom', custom: '小伙伴', source: 'sqlite' })
+    assert.deepEqual((await worker.request('monitor.snapshot', {})).handoffGreeting, custom)
+    await worker.request('monitor.setHandoffGreeting', { mode: 'none' })
+    for (const input of [{ mode: 'bad' }, { mode: 'custom', custom: 2 }, { mode: 'custom', custom: 'x'.repeat(121) }]) {
+      await assert.rejects(worker.request('monitor.setHandoffGreeting', input as never), /Invalid/)
+    }
+    assert.deepEqual(actions, [{ action: 'setHandoffGreeting', mode: 'custom', custom: '小伙伴' }, { action: 'setHandoffGreeting', mode: 'none' }])
+    for (const invalid of [{ mode: 'invalid' }, { source: 'file' }, { custom: null }]) {
+      greeting = { mode: 'baby', source: 'default', custom: '', ...invalid }
+      assert.equal((await worker.request('monitor.snapshot', { forceRefresh: true })).handoffGreeting, undefined)
+    }
+  } finally {
+    await worker.deactivate()
+    main.setBridgeFactoryForTesting()
+  }
+})
+
+test('normalizes optional event-loop samples and missing last slow phase', () => {
+  const sample = { p50Ms: 1.2, p95Ms: 3.4, maxMs: 88, lastSlowMs: 80, lastSlowPhase: 'scan', lastSlowAt: '2026-11-29T12:00:00Z' }
+  assert.deepEqual(normalizeDoctor({ eventLoop: sample }, '', '').eventLoop, sample)
+  assert.deepEqual(normalizeDoctor({ eventLoop: { ...sample, lastSlowPhase: null, lastSlowAt: undefined } }, '', '').eventLoop,
+    { ...sample, lastSlowPhase: '', lastSlowAt: '' })
 })
 
 test('falls back cleanly for a missing local installation', async () => {
@@ -553,6 +621,44 @@ test('supports v1.10.4 parent-workspace binding, cross-workspace unbound isolati
   }
 })
 
+test('gates update options by upstream version and validates them before dispatch', async () => {
+  for (const version of ['', 'unknown', '1.13.9', '1.14.0-rc.1']) assert.equal(supportsUpdateSource(version), false)
+  for (const version of ['v1.14.0', '1.15.1', '2.0.0']) assert.equal(supportsUpdateSource(version), true)
+  let installed = '1.13.9'
+  let routeVersion = installed
+  const calls: [string, Row][] = []
+  main.setBridgeFactoryForTesting(async () => ({
+    get version() { return installed }, get routeVersion() { return routeVersion },
+    close() {}, listSources: async () => [], request: async () => ({}),
+    async requestRaw(route, body = {}) {
+      calls.push([route, body])
+      return { status: route === 'version' ? 'current' : 'updated' }
+    }
+  }))
+  const worker = await mountWorker(main, { host: mockHost({ settings: { updateSource: 'cn' } }) })
+  try {
+    await worker.request('monitor.checkVersion', { source: 'cn', lang: 'zh' })
+    await worker.request('monitor.updateUpstream', { version: '1.14.0', source: 'cn', lang: 'zh' })
+    installed = '1.14.0'
+    await worker.request('monitor.checkVersion', { source: 'cn', lang: 'zh' })
+    routeVersion = installed
+    await worker.request('monitor.checkVersion', {})
+    await worker.request('monitor.checkVersion', { source: 'auto', lang: 'en' })
+    await worker.request('monitor.updateUpstream', { version: '1.15.1', source: 'official', lang: 'zh' })
+    assert.equal((await worker.request('monitor.checkVersion', { lang: 'fr' as never })).status, 'error')
+    assert.equal((await worker.request('monitor.updateUpstream', { version: '1.15.1', source: 'bad' as never })).ok, false)
+    assert.deepEqual(calls, [
+      ['version', { mode: 'manual', fresh: false }], ['update', { version: '1.14.0' }],
+      ['version', { mode: 'manual', fresh: false }],
+      ['version', { mode: 'manual', fresh: false, source: 'cn' }], ['version', { mode: 'manual', fresh: false, source: 'auto', lang: 'en' }],
+      ['update', { version: '1.15.1', source: 'official', lang: 'zh' }]
+    ])
+  } finally {
+    await worker.deactivate()
+    main.setBridgeFactoryForTesting()
+  }
+})
+
 test('checks upstream versions, toggles auto-update with background cycle, and runs in-place updates', async () => {
   let installed = '1.10.3'
   let autoEnabled = false
@@ -597,7 +703,8 @@ test('checks upstream versions, toggles auto-update with background cycle, and r
   delete process.env.AGY_DART_DISABLE_AUTO_UPDATE_CHECK
   const worker = await mountWorker(main, { host: mockHost() })
   try {
-    const info = await worker.request('monitor.checkVersion', { mode: 'manual', fresh: true })
+    const info = await worker.request('monitor.checkVersion', { mode: 'manual', fresh: true, source: 'cn', lang: 'zh' })
+    assert.deepEqual(calls.find(([route]) => route === 'version'), ['version', { mode: 'manual', fresh: true }])
     assert.equal(info.status, 'update')
     assert.equal(info.latestVersion, '1.10.4')
     assert.equal(info.hasVerifiedAsset, true)
@@ -607,7 +714,8 @@ test('checks upstream versions, toggles auto-update with background cycle, and r
     await setImmediate()
     assert.equal(autoCycles, 1)
 
-    const updated = await worker.request('monitor.updateUpstream', { version: '1.10.4' })
+    const updated = await worker.request('monitor.updateUpstream', { version: '1.10.4', source: 'official', lang: 'en' })
+    assert.deepEqual(calls.find(([route]) => route === 'update'), ['update', { version: '1.10.4' }])
     assert.equal(updated.ok, true)
     assert.equal(updated.version, '1.10.4')
     assert.equal((await worker.request('monitor.snapshot', { forceRefresh: true })).version, '1.10.4')
@@ -621,6 +729,66 @@ test('checks upstream versions, toggles auto-update with background cycle, and r
   } finally {
     if (prevEnv === undefined) delete process.env.AGY_DART_DISABLE_AUTO_UPDATE_CHECK
     else process.env.AGY_DART_DISABLE_AUTO_UPDATE_CHECK = prevEnv
+    await worker.deactivate()
+    main.setBridgeFactoryForTesting()
+  }
+})
+
+test('tracks most recently active same-workspace session without bouncing back to stale waiting sessions', async () => {
+  assert.equal(workspaceConversation({
+    current: { conversationId: 'older-conv', cwd: 'D:/dev', lastActivityTs: 1000 },
+    sessions: [
+      { conversationId: 'older-conv', cwd: 'D:/dev', lastActivityTs: 1000 },
+      { conversationId: 'newer-conv', cwd: 'D:/dev', lastActivityTs: 2000 }
+    ]
+  }, 'D:/dev'), 'newer-conv')
+
+  let agents = [
+    { terminalId: 't1', title: 'Old Waiting', agent: 'antigravity', sessionId: 'conv-waiting', state: 'waiting' as const, stateStartedAt: 1000 },
+    { terminalId: 't2', title: 'Recent Done', agent: 'antigravity', sessionId: 'conv-done', state: 'done' as const, stateStartedAt: 2000 }
+  ]
+  main.setBridgeFactoryForTesting(async () => ({
+    version: '1.12.1', close() {}, listSources: async () => [],
+    request: async route => route === 'watchdog' ? {
+      sessions: [
+        { conversationId: 'other-ws', convTitle: 'Other WS', workspaceLabel: 'Other', cwd: 'D:/other', phase: 'IDLE' },
+        { conversationId: 'conv-waiting', convTitle: 'Old Waiting', workspaceLabel: 'Dev', cwd: 'D:/dev', phase: 'IDLE' },
+        { conversationId: 'conv-done', convTitle: 'Recent Done', workspaceLabel: 'Dev', cwd: 'D:/dev', phase: 'IDLE' }
+      ]
+    } : {}
+  }))
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-dev', branch: 'main', displayName: 'Dev', terminals: [] },
+      'workspace.list': { workspaces: [{ id: 'ws-dev', name: 'Dev', kind: 'folder', path: 'D:/dev', branch: 'main', hostId: null }], truncated: false },
+      'agents.list': () => ({ agents })
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const snap = await worker.request('monitor.snapshot', { forceRefresh: true })
+    assert.equal(snap.conversationId, 'conv-done')
+    assert.equal(snap.workspaceId, 'ws-dev')
+    assert.equal(snap.workspaceName, 'Dev')
+    assert.deepEqual(snap.sessions.map(s => [s.id, s.inWorkspace]), [
+      ['conv-waiting', true],
+      ['conv-done', true],
+      ['other-ws', false]
+    ])
+
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'ws-dev', paneKey: 't1', state: 'waiting', receivedAt: 3000, sessionId: 'conv-waiting'
+    })
+    const switched = await worker.request('monitor.snapshot', { forceRefresh: true })
+    assert.equal(switched.conversationId, 'conv-waiting')
+
+    agents = [
+      { terminalId: 't1', title: 'Old Waiting', agent: 'antigravity', sessionId: 'conv-waiting', state: 'waiting', stateStartedAt: 1000 },
+      { terminalId: 't2', title: 'Active Working', agent: 'antigravity', sessionId: 'conv-done', state: 'working', stateStartedAt: 2500 }
+    ]
+    const working = await worker.request('monitor.snapshot', { forceRefresh: true })
+    assert.equal(working.conversationId, 'conv-done')
+  } finally {
     await worker.deactivate()
     main.setBridgeFactoryForTesting()
   }

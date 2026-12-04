@@ -19,6 +19,7 @@ type Sidecar = {
 }
 export type Bridge = {
   version: string
+  routeVersion?: string
   request(route: string, input?: Row): Promise<Row>
   requestRaw?(route: string, input?: Row): Promise<Row>
   runAutoUpdateCycle?(): Promise<Row>
@@ -80,6 +81,8 @@ export async function openBridge(pluginPath: string, persistSafetyState = true):
 
     return {
       get version() { return currentVersion },
+      // An in-place update changes the installed version while these handlers remain loaded.
+      routeVersion: currentVersion,
       request, requestRaw, close,
       runAutoUpdateCycle: server.runAutoUpdateCycle ? async () => row(await server.runAutoUpdateCycle?.()) : undefined,
       async refreshVersion() {
@@ -136,6 +139,14 @@ export function supportsCompactDb(version: string): boolean {
   return major > 1 || (major === 1 && minor >= 10)
 }
 
+export function supportsUpdateSource(version: string): boolean {
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(-[\w.-]+)?(?:\+[\w.-]+)?$/i.exec(version.trim())
+  if (!match) return false
+  const [, major, minor, patch, prerelease] = match
+  return Number(major) > 1 || (Number(major) === 1 &&
+    (Number(minor) > 14 || (Number(minor) === 14 && (Number(patch) > 0 || !prerelease))))
+}
+
 function isShallowRoot(dir: string): boolean {
   const resolved = resolve(dir)
   if (parse(resolved).root === resolved) return true
@@ -144,20 +155,40 @@ function isShallowRoot(dir: string): boolean {
   return target === norm(homedir()) || target === norm(tmpdir())
 }
 
+export function workspaceCwdMatch(workspaceCwd: string, sessionCwd: string): 'direct' | 'parent' | 'none' {
+  if (!workspaceCwd || !sessionCwd.trim()) return 'none'
+  const delta = relative(workspaceCwd, sessionCwd)
+  if (!delta || (!delta.startsWith('..') && !isAbsolute(delta))) return 'direct'
+  if (isShallowRoot(sessionCwd)) return 'none'
+  const up = relative(sessionCwd, workspaceCwd)
+  if (up && !up.startsWith('..') && !isAbsolute(up)) return 'parent'
+  return 'none'
+}
+
+function sessionActivityTs(session: Row): number {
+  return num(session.lastActivityTs) || num(session.updatedAt) || num(session.lastUserTurnTs)
+}
+
 export function workspaceConversation(watchdog: Row, cwd: string): string {
   if (!cwd) return ''
   const current = row(watchdog.current)
-  const sessions = [current, ...rows(watchdog.sessions, 40)]
-    .filter(s => s.isSubagent !== true && typeof s.cwd === 'string' && s.cwd.trim() !== '')
-  for (const session of sessions) {
-    const delta = relative(cwd, session.cwd as string)
-    if (!delta || (!delta.startsWith('..') && !isAbsolute(delta))) return conversation(session.conversationId)
+  const seen = new Set<string>()
+  const sessions: { id: string; match: 'direct' | 'parent'; activityTs: number; index: number }[] = []
+  const candidates = [current, ...rows(watchdog.sessions, 40)]
+  for (let index = 0; index < candidates.length; index++) {
+    const s = candidates[index]
+    if (s.isSubagent === true || typeof s.cwd !== 'string' || !s.cwd.trim()) continue
+    const id = conversation(s.conversationId)
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    const match = workspaceCwdMatch(cwd, s.cwd)
+    if (match === 'none') continue
+    sessions.push({ id, match, activityTs: sessionActivityTs(s), index })
   }
-  for (const session of sessions) {
-    const sessionCwd = session.cwd as string
-    if (isShallowRoot(sessionCwd)) continue
-    const up = relative(sessionCwd, cwd)
-    if (up && !up.startsWith('..') && !isAbsolute(up)) return conversation(session.conversationId)
-  }
-  return ''
+  sessions.sort((a, b) =>
+    Number(a.match !== 'direct') - Number(b.match !== 'direct') ||
+    b.activityTs - a.activityTs ||
+    a.index - b.index
+  )
+  return sessions[0]?.id ?? ''
 }

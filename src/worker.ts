@@ -1,11 +1,12 @@
 
-import type { OrcaWorkerApi } from 'orca/worker'
-import { openBridge, pluginRoot, scopeOf, sidecarTarget, supportsCompactDb, workspaceConversation, type Bridge, type BridgeFactory } from './agy-dart-bridge'
+import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
+import { openBridge, pluginRoot, scopeOf, sidecarTarget, supportsCompactDb, supportsUpdateSource, workspaceConversation, workspaceCwdMatch, type Bridge, type BridgeFactory } from './agy-dart-bridge'
 import { readQuota, storedQuota, unavailableQuota } from './antigravity-quota'
 import { readPerformance } from './antigravity-telemetry'
 import { currencyMode, formatMoney } from './cost'
 import { DEFAULT_USD_TO_CNY, fallbackExchangeRate, FX_TTL_MS, readExchangeRate, storedExchangeRate } from './exchange-rate'
-import { conversation, emptyPerformance, errorText, normalizeAutoUpdate, normalizeChunks, normalizeDoctor, normalizeHandoff, normalizeSearch, normalizeSnapshot, normalizeUpdateResult, normalizeVersionInfo, num, row, rows, type Row } from './normalize'
+import { conversation, emptyPerformance, errorText, normalizeAutoUpdate, normalizeChunks, normalizeDoctor, normalizeGreeting, normalizeHandoff, normalizeSearch, normalizeSnapshot, normalizeUpdateResult, normalizeVersionInfo, num, row, rows, type Row } from './normalize'
+import { isGreetingMode, isUpdateSource, type UpdateOptions } from './protocol'
 import type { AntigravityQuota, CurrencyMode, ExchangeRate, MonitorSnapshot, PerformanceSummary, SnapshotRequest, Target, Toggle } from './protocol'
 
 const STATUS_ITEM = 'agy-dart-status'
@@ -19,7 +20,7 @@ const autoUpdatePeriodMs = 6 * 60 * 60 * 1000
 const semverRe = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
 const toggleRoutes: Record<Toggle, string> = { active: 'toggle-active', cliFilter: 'cli-filter', readDedup: 'read-dedup' }
 
-type Focus = { cwd: string; conversationId: string }
+type Focus = { workspaceId: string; workspaceName: string; cwd: string; conversationId: string }
 type Status = { id: string; text: string; tone: 'neutral' | 'success' | 'warning' | 'danger'; tooltip: string }
 type ViewTarget = { scope: MonitorSnapshot['scope']; conversationId: string }
 type Cached = { snapshot: MonitorSnapshot; signature: string; readAt: number }
@@ -79,8 +80,8 @@ export function statusFor(snapshot: MonitorSnapshot, now = Date.now(),
   const tooltip = [
     label,
     ...(!installed || error ? [error || snapshot.pluginPath] : [
-      'Context: ' + count(context.tokens) + ' / ' + count(context.windowTokens) + ' tokens',
-      'KV cache: ' + cacheText + ' · ' + cache.hitRatePct.toFixed(1) + '% hit rate',
+      'Context: ' + count(context.tokens) + ' / ' + count(context.effectiveWindowTokens ?? context.windowTokens) + ' tokens',
+      'KV cache: ' + cacheText + ' · ' + (cache.hitRatePct === null ? 'hit rate unreported' : cache.hitRatePct.toFixed(1) + '% hit rate'),
       'Saved: ' + count(savings.tokens) + ' tokens · ' + savings.percent.toFixed(1) + '%',
       'Safety: ' + (safety.severity === 'none' ? safety.status || 'No active alert' : safety.severity),
       ...(cost.available ? ['Est. cost: ~' + money(cost.totalUsd) +
@@ -119,6 +120,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let lastStatus = ''
   const feeds = new Map<string, ViewTarget>()
   const cache = new Map<string, Cached>()
+  const recentWorkspaceAgent = new Map<string, { conversationId: string; at: number }>()
   let cachedQuota: AntigravityQuota | undefined
   let quotaHydration: Promise<void> | undefined
   let quotaFlight: Promise<AntigravityQuota> | undefined
@@ -215,12 +217,30 @@ export default function activate(orca: OrcaWorkerApi): void {
         : null,
       orca.host.call('agents.list', undefined, { signal: AbortSignal.timeout(1500) }).catch(() => null)
     ])
-    const current = workspaces?.workspaces.find(w => w.id === workspace?.workspaceId)
-    if (current?.hostId && current.hostId !== 'local') return { cwd: '', conversationId: '' }
+    const workspaceId = workspace?.workspaceId || ''
+    const current = workspaces?.workspaces.find(w => w.id === workspaceId)
+    const workspaceName = current?.name || workspace?.displayName || ''
+    if (current?.hostId && current.hostId !== 'local') {
+      return { workspaceId, workspaceName, cwd: '', conversationId: '' }
+    }
+    const recent = workspaceId ? recentWorkspaceAgent.get(workspaceId) : undefined
     const candidates = (agents?.agents ?? [])
       .filter(a => /^(agy|antigravity)([-_. ]|$)/i.test(a.agent || '') && conversation(a.sessionId))
-      .sort((a, b) => Number(a.state === 'done') - Number(b.state === 'done') || b.stateStartedAt - a.stateStartedAt)
-    return { cwd: current?.path || '', conversationId: conversation(candidates[0]?.sessionId) }
+      .sort((a, b) => {
+        const workingDiff = Number(b.state === 'working') - Number(a.state === 'working')
+        if (workingDiff) return workingDiff
+        const aAt = recent && conversation(a.sessionId) === recent.conversationId
+          ? Math.max(a.stateStartedAt, recent.at) : a.stateStartedAt
+        const bAt = recent && conversation(b.sessionId) === recent.conversationId
+          ? Math.max(b.stateStartedAt, recent.at) : b.stateStartedAt
+        return bAt - aAt
+      })
+    return {
+      workspaceId,
+      workspaceName,
+      cwd: current?.path || '',
+      conversationId: conversation(candidates[0]?.sessionId)
+    }
   }
 
   async function getBridge(): Promise<Bridge> {
@@ -284,9 +304,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         try { performance = await performanceReader(id) }
         catch { /* Optional telemetry must not interrupt the snapshot. */ }
       }
-      next = normalizeSnapshot({ ...base, conversationId: id, stats, diag, watchdog, safety: report, sources, performance, version: source.version })
+      const matchesWorkspace = focus.cwd ? (sessionCwd: string) => workspaceCwdMatch(focus.cwd, sessionCwd) !== 'none' : undefined
+      next = normalizeSnapshot({
+        ...base, conversationId: id, workspaceId: focus.workspaceId, workspaceName: focus.workspaceName, matchesWorkspace,
+        stats, diag, watchdog, safety: report, sources, performance, version: source.version
+      })
     } catch (error) {
-      next = normalizeSnapshot({ ...base, conversationId: target.conversationId, installed: source !== undefined,
+      next = normalizeSnapshot({ ...base, conversationId: target.conversationId, workspaceId: focus.workspaceId,
+        workspaceName: focus.workspaceName, installed: source !== undefined,
         version: source?.version, error: errorText(error) })
     }
 
@@ -348,6 +373,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     return source.requestRaw ? source.requestRaw(route, input) : source.request(route, input)
   }
 
+  async function updateOptions(bridge: Bridge, { source, lang }: UpdateOptions = {}): Promise<UpdateOptions> {
+    if (source !== undefined && !isUpdateSource(source)) throw new Error('Invalid update source')
+    if (lang !== undefined && lang !== 'zh' && lang !== 'en') throw new Error('Invalid update language')
+    if (!supportsUpdateSource(bridge.version) || (bridge.routeVersion !== undefined && !supportsUpdateSource(bridge.routeVersion))) return {}
+    const selected = source ?? await orca.settings.get('updateSource').catch(() => 'auto')
+    return { source: isUpdateSource(selected) ? selected : 'auto', ...(lang === undefined ? {} : { lang }) }
+  }
+
   function schedule(): void {
     clearTimeout(timer)
     if (!stopped) timer = setTimeout(() => kick(), intervalMs)
@@ -379,6 +412,25 @@ export default function activate(orca: OrcaWorkerApi): void {
   function onContextChange(): void {
     clearTimeout(debounce)
     debounce = setTimeout(() => kick(), 250)
+  }
+
+  function onAgentStatusChanged(payload: PluginEvents['agent.status.changed']): void {
+    const cid = conversation(payload?.sessionId)
+    const wsIds = [payload?.workspaceListId, payload?.workspaceId]
+      .filter((id): id is string => typeof id === 'string' && id.trim() !== '')
+    if (cid && wsIds.length > 0) {
+      const at = typeof payload.receivedAt === 'number' && Number.isFinite(payload.receivedAt) ? payload.receivedAt : Date.now()
+      for (const wsId of wsIds) {
+        recentWorkspaceAgent.delete(wsId)
+        recentWorkspaceAgent.set(wsId, { conversationId: cid, at })
+      }
+      while (recentWorkspaceAgent.size > 32) {
+        const oldest = recentWorkspaceAgent.keys().next().value
+        if (oldest === undefined) break
+        recentWorkspaceAgent.delete(oldest)
+      }
+    }
+    onContextChange()
   }
 
   function watch(panel: string, target: ViewTarget): void {
@@ -415,7 +467,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   const subscriptions = [
     orca.commands.register(REFRESH_COMMAND, () => enqueue(() => refreshAll(true))),
     orca.events.on('workspace.changed', onContextChange),
-    orca.events.on('agent.status.changed', onContextChange),
+    orca.events.on('agent.status.changed', onAgentStatusChanged),
     orca.settings.onDidChange(change => {
       if (change.key === 'pollIntervalSec' || change.key === 'agyDartPluginPath' || change.key === 'currency') kick(true)
     }),
@@ -460,6 +512,17 @@ export default function activate(orca: OrcaWorkerApi): void {
       const { body, source } = await targeted(input)
       return normalizeHandoff(await source.request('handoff', { ...body, includeSafety: input.includeSafety === true, maxBytes: 15_000 }))
     }, ctx.signal)),
+    orca.panels.handle('monitor.setHandoffGreeting', (input, ctx) => enqueue(async () => {
+      const { mode, custom } = input
+      if (!isGreetingMode(mode)) throw new Error('Invalid handoff greeting mode')
+      if (custom !== undefined && (typeof custom !== 'string' || custom.length > 120)) throw new Error('Invalid custom greeting')
+      const source = await getBridge()
+      const result = await source.request('watchdog/action', { action: 'setHandoffGreeting', mode, ...(custom === undefined ? {} : { custom }) })
+      const greeting = normalizeGreeting(result.handoffGreeting)
+      if (!greeting) throw new Error('Missing handoff greeting in agy-dart response')
+      await refreshAll(true)
+      return greeting
+    }, ctx.signal)),
     orca.panels.handle('monitor.maintenance', (input, ctx) => enqueue(async () => {
       if (input.action !== 'purge' && input.action !== 'maintenance' && input.action !== 'compact') {
         throw new Error('Invalid maintenance action')
@@ -501,7 +564,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         return normalizeVersionInfo({ status: 'idle', currentVersion: source.version }, source.version)
       }
       try {
-        const result = await requestRaw(source, 'version', { mode, fresh: input?.fresh === true })
+        const result = await requestRaw(source, 'version', { mode, fresh: input?.fresh === true, ...await updateOptions(source, input) })
         return normalizeVersionInfo(result, source.version)
       } catch (error) {
         return normalizeVersionInfo({ status: 'error', currentVersion: source.version, error: errorText(error) }, source.version)
@@ -526,7 +589,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const source = await getBridge()
       const previous = source.version
       try {
-        const result = await requestRaw(source, 'update', { version })
+        const result = await requestRaw(source, 'update', { version, ...await updateOptions(source, input) })
         const normalized = normalizeUpdateResult(result, previous)
         if (normalized.ok) {
           await source.refreshVersion?.()

@@ -6,6 +6,16 @@ export type CacheWarmth = 'warm' | 'expiring' | 'cold'
 export type SafetySeverity = 'none' | 'medium' | 'high' | 'critical'
 export type Toggle = 'active' | 'cliFilter' | 'readDedup'
 export type CurrencyMode = 'USD' | 'CNY'
+export type UpdateSource = 'auto' | 'official' | 'cn'
+export type UpdateOptions = { source?: UpdateSource; lang?: 'zh' | 'en' }
+export function isUpdateSource(value: unknown): value is UpdateSource {
+  return value === 'auto' || value === 'official' || value === 'cn'
+}
+export type HandoffGreetingMode = 'baby' | 'partner' | 'wingman' | 'none' | 'custom'
+export type HandoffGreeting = { mode: HandoffGreetingMode; custom: string; source: 'default' | 'sqlite' }
+export function isGreetingMode(value: unknown): value is HandoffGreetingMode {
+  return value === 'baby' || value === 'partner' || value === 'wingman' || value === 'none' || value === 'custom'
+}
 export type ExchangeRate = { usdToCny: number; fetchedAt: number; source: 'live' | 'fallback'; error?: string }
 export type UpstreamVersionInfo = {
   status: 'idle' | 'current' | 'update' | 'error'
@@ -60,6 +70,7 @@ export type Session = {
   contextPct: number | null
   cache: CacheWarmth | null
   stall: 'none' | 'suspect' | 'stalled' | 'spinning'
+  inWorkspace?: boolean
 }
 
 export type IndexedSource = { id: string; title: string; kind?: string; bytes: number; chunks: number }
@@ -106,10 +117,13 @@ export type MonitorSnapshot = {
   scope: Scope
   requestedConversationId: string
   conversationId: string
+  workspaceId?: string
+  workspaceName?: string
   protection: { active: boolean; cliFilter: boolean; readDedup: boolean; cutoffBytes: number }
-  context: { tokens: number; windowTokens: number; percent: number; model: string }
+  context: { tokens: number; windowTokens: number; effectiveWindowTokens?: number; reservedOutputTokens?: number; percent: number; model: string }
   cache: {
-    warmth: CacheWarmth; estimatedExpireTs: number; hitRatePct: number; tailReprocessTokens: number
+    warmth: CacheWarmth; estimatedExpireTs: number; hitRatePct: number | null; tailReprocessTokens: number
+    unreportedTurns?: number; reportedTurns?: number
     shortGapColdCount: number; shortGapChurn: boolean; shortCliffSkipped: boolean
   }
   performance: PerformanceSummary
@@ -120,7 +134,8 @@ export type MonitorSnapshot = {
     interceptions: number; sources: number; chunks: number
   }
   composition: { kind: string; tokens: number; percent: number }[]
-  recentTurns: { turn: number; stepIndex?: number; tokens: number; hitRatePct: number; tool: string; bust: boolean }[]
+  recentTurns: { turn: number; stepIndex?: number; tokens: number; hitRatePct: number | null; cacheReadReported?: boolean; tool: string; bust: boolean }[]
+  handoffGreeting?: HandoffGreeting
   sessions: Session[]
   safety: {
     severity: SafetySeverity
@@ -155,6 +170,7 @@ export type HandoffResponse = {
 }
 export type ActionResponse = { ok: boolean; error?: string; deleted: number; reclaimedBytes: number }
 export type DoctorResponse = {
+  eventLoop?: { p50Ms: number; p95Ms: number; maxMs: number; lastSlowPhase: string; lastSlowMs: number; lastSlowAt: string }
   status: string
   healthy: boolean
   sqliteVersion: string
@@ -181,12 +197,13 @@ declare module 'orca' {
     'monitor.search': { input: Target & { query: string; sourceId?: string }; output: SearchResponse }
     'monitor.sourceChunks': { input: { sourceId: string }; output: SourceChunksResponse }
     'monitor.handoff': { input: Target & { includeSafety?: boolean }; output: HandoffResponse }
+    'monitor.setHandoffGreeting': { input: { mode: HandoffGreetingMode; custom?: string }; output: HandoffGreeting }
     'monitor.maintenance': { input: Target & { action: 'purge' | 'maintenance' | 'compact' }; output: ActionResponse }
     'monitor.watchdogAction': { input: Target & { action: string }; output: MonitorSnapshot }
     'monitor.doctor': { input: Record<string, never>; output: DoctorResponse }
-    'monitor.checkVersion': { input: { mode?: 'auto' | 'manual'; fresh?: boolean }; output: UpstreamVersionInfo }
+    'monitor.checkVersion': { input: UpdateOptions & { mode?: 'auto' | 'manual'; fresh?: boolean }; output: UpstreamVersionInfo }
     'monitor.setAutoUpdate': { input: { enabled?: boolean; dismissNotice?: boolean }; output: UpstreamAutoUpdate }
-    'monitor.updateUpstream': { input: { version: string }; output: UpstreamUpdateResult }
+    'monitor.updateUpstream': { input: UpdateOptions & { version: string }; output: UpstreamUpdateResult }
   }
   interface PluginPanelEvents {
     'monitor.updated': MonitorSnapshot

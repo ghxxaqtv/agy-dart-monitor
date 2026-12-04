@@ -125,6 +125,7 @@ test('shows overview, changes tabs, switches conversations and requests scoped c
 
     await view.select(tabs, 'sessions')
     assert.equal(view.valueOf(tabs), 'sessions')
+    assert.equal(view.find({ label: 'Handoff greeting' }), null)
     await view.press({ label: 'Other session' })
     assert.deepEqual(calls.at(-1), ['snapshot', { scope: 'conversation', conversationId: 'other-123', forceRefresh: false }])
     await view.press({ text: 'Generate Handoff Brief' })
@@ -146,6 +147,7 @@ test('shows overview, changes tabs, switches conversations and requests scoped c
     await view.select(tabs, 'controls')
     assert.equal(view.valueOf(tabs), 'controls')
     assert.match(JSON.stringify(view.tree()), /SQLite version.*3.50/)
+    assert.doesNotMatch(JSON.stringify(view.tree()), /Event-loop lag/)
     assert.match(JSON.stringify(view.tree()), /Reclaimable space.*1 KiB \(25%\)/)
     await view.press({ text: 'Compact DB' })
     assert.deepEqual(calls.at(-1), ['cleanup', { scope: 'global', action: 'compact' }])
@@ -251,6 +253,62 @@ test('shows session measurements, merges performance into recent cache turns, an
   } finally {
     await dispose(view)
   }
+})
+
+test('displays effective input capacity, reserved output and unreported cache turns', async () => {
+  const data: MonitorSnapshot = {
+    ...snapshot, context: { ...snapshot.context, tokens: 372_000, effectiveWindowTokens: 744_000, reservedOutputTokens: 256_000, percent: 50 },
+    cache: { ...snapshot.cache, hitRatePct: null, unreportedTurns: 2, reportedTurns: 0 },
+    recentTurns: [{ ...snapshot.recentTurns[0]!, hitRatePct: null, cacheReadReported: false, bust: true }]
+  }
+  const view = await mount(panel, { host: mockHost({ requests: {
+    'monitor.snapshot': data, 'monitor.quota': noQuota, 'monitor.checkVersion': idleVersion
+  } }) })
+  try {
+    assert.ok(view.find({ text: '372,000 / 744,000 tokens' }))
+    assert.ok(view.find({ text: 'Window: 1,000,000 (256,000 reserved for output)' }))
+    assert.equal(view.find({ type: 'Progress', label: 'Context usage' })?.props.value, 50)
+    assert.match(JSON.stringify(view.tree()), /Cache hit rate.*— \(2 unreported\)/)
+    await view.toggle({ label: 'Recent Cache Turns' })
+    const table = view.find({ type: 'Table', label: 'Recent Cache Turns' })
+    assert.equal((table?.props.rows as { cells: { hit: string } }[])[0]?.cells.hit, '—')
+    await view.post('monitor.updated', { ...data, cache: { ...data.cache, hitRatePct: 0, reportedTurns: 1 } })
+    assert.match(JSON.stringify(view.tree()), /Cache hit rate.*0% \(2 unreported excluded\)/)
+  } finally { await dispose(view) }
+})
+
+test('changes handoff presets, submits custom greetings and clears obsolete briefs', async () => {
+  const calls: unknown[] = []
+  const data: MonitorSnapshot = { ...snapshot, handoffGreeting: { mode: 'baby', custom: '', source: 'default' } }
+  const view = await mount(panel, { host: mockHost({ requests: {
+    'monitor.snapshot': data, 'monitor.quota': noQuota, 'monitor.checkVersion': idleVersion,
+    'monitor.handoff': { markdown: '# Brief', summary: '', truncated: false, hasSafetyContext: false },
+    'monitor.setHandoffGreeting': input => {
+      calls.push(input)
+      return { mode: input.mode, custom: input.custom ?? '', source: 'sqlite' }
+    }
+  } }) })
+  try {
+    await view.select(tabs, 'sessions')
+    const picker = { label: 'Handoff greeting' }, input = { label: 'Custom greeting' }
+    assert.equal(view.valueOf(picker), 'baby')
+    await view.press({ text: 'Generate Handoff Brief' })
+    assert.ok(view.find({ label: 'Handoff Brief' }))
+    await view.select(picker, 'partner')
+    assert.equal(view.valueOf(picker), 'partner')
+    assert.equal(view.find({ label: 'Handoff Brief' }), null)
+    await view.select(picker, 'custom')
+    assert.equal(view.find(input)?.props.maxLength, 24)
+    await view.type(input, 'Teammate')
+    await view.submit(input)
+    assert.equal(view.valueOf(input), 'Teammate')
+    await view.type(input, '', { replace: true })
+    await view.press({ text: 'Save' })
+    await view.select(picker, 'none')
+    assert.equal(view.find(input), null)
+    assert.deepEqual(calls, [{ mode: 'partner' }, { mode: 'custom' }, { mode: 'custom', custom: 'Teammate' },
+      { mode: 'custom', custom: '' }, { mode: 'none' }])
+  } finally { await dispose(view) }
 })
 
 test('loads quota on setup and retains balances on a failed refresh', async () => {
@@ -431,13 +489,14 @@ test('labels high thinking costs and Memory Bank sources in both panel languages
 test('localizes the cost details, empty state and upstream update controls', async () => {
   let current = { ...snapshot, version: '1.10.3' }
   const updateCalls: [string, unknown][] = []
-  const view = await mount(panel, { host: mockHost({ settings: { locale: 'zh-CN', currency: 'CNY' }, requests: {
+  const host = mockHost({ settings: { locale: 'zh-CN', currency: 'CNY', updateSource: 'cn' }, requests: {
     'monitor.snapshot': () => current,
     'monitor.quota': noQuota,
     'monitor.exchangeRate': fallbackFx,
     'monitor.doctor': () => ({
       healthy: true, status: 'HEALTHY', sqliteVersion: '3.50', dbSizeBytes: 4096, walSizeBytes: 2048,
       reclaimableBytes: 0, reclaimablePct: 0, lastVacuumAt: '', schemaVersion: '4',
+      eventLoop: { p50Ms: 5, p95Ms: 12, maxMs: 80, lastSlowPhase: 'scan', lastSlowMs: 76, lastSlowAt: '' },
       trackedFileReads: 5, totalEvents: 24, dbPath: 'ctx.db', pluginPath: current.pluginPath, version: current.version
     }),
     'monitor.checkVersion': input => {
@@ -458,9 +517,11 @@ test('localizes the cost details, empty state and upstream update controls', asy
       current = { ...current, version: input.version }
       return { ok: true, status: 'updated', previousVersion: '1.10.3', version: input.version, releaseTag: 'v' + input.version, releaseUrl: '' }
     }
-  } }) })
+  } })
+  const view = await mount(panel, { host })
   const section = { type: 'Collapsible', label: '费用估算' }
   try {
+    assert.deepEqual(updateCalls[0], ['check', { mode: 'auto', fresh: false, source: 'cn', lang: 'zh' }])
     assert.equal(view.find(section)?.props.description, '~¥3.02')
     assert.equal(view.find(section)?.props.defaultOpen, false)
     assert.ok(view.find({ type: 'Callout', label: '发现 agy-dart 新版本' }))
@@ -477,11 +538,88 @@ test('localizes the cost details, empty state and upstream update controls', asy
     assert.match(JSON.stringify(view.tree()), /短间隔冷崖.*2 · 已暂停自动保活.*warning/)
 
     await view.select({ label: '监控页面' }, 'controls')
+    assert.match(JSON.stringify(view.tree()), /事件循环延迟.*p50 \/ p95 \/ max: 5 \/ 12 \/ 80 ms · 最近：scan 76 ms/)
+    assert.equal(view.valueOf({ label: '更新来源' }), 'cn')
+    await view.select({ label: '更新来源' }, 'official')
+    assert.equal(host.data().settings.updateSource, 'official')
+    await view.press({ text: '检查更新' })
+    assert.deepEqual(updateCalls.at(-1), ['check', { mode: 'manual', fresh: true, source: 'official', lang: 'zh' }])
     await view.toggle({ label: '自动更新 agy-dart' })
     assert.deepEqual(updateCalls.at(-1), ['auto', { enabled: true }])
     await view.press({ text: '更新至 v1.10.4' })
-    assert.deepEqual(updateCalls.at(-1), ['update', { version: '1.10.4' }])
+    assert.deepEqual(updateCalls.at(-1), ['update', { version: '1.10.4', source: 'official', lang: 'zh' }])
     assert.ok(view.find({ type: 'Callout', label: 'agy-dart 已更新至 v1.10.4' }))
+  } finally {
+    await dispose(view)
+  }
+})
+
+test('shows auto-followed title, offers auto-follow reset when pinned, and unpins on workspace switch', async () => {
+  const requests: unknown[] = []
+  const wsOne: MonitorSnapshot = {
+    ...snapshot,
+    workspaceId: 'ws-1',
+    workspaceName: 'Dev',
+    sessions: [
+      { id: 'live-123', title: 'Main session', workspace: 'Dev', phase: 'IDLE', contextPct: 12, cache: 'warm', stall: 'none', inWorkspace: true },
+      { id: 'other-123', title: 'Other session', workspace: 'Dev', phase: 'LLM', contextPct: 40, cache: 'expiring', stall: 'none', inWorkspace: true },
+      { id: 'ws2-conv', title: 'Second repo', workspace: 'RepoB', phase: 'IDLE', contextPct: 8, cache: 'cold', stall: 'none', inWorkspace: false }
+    ]
+  }
+  const wsTwo: MonitorSnapshot = {
+    ...wsOne,
+    workspaceId: 'ws-2',
+    workspaceName: 'RepoB',
+    conversationId: 'ws2-conv',
+    sessions: [
+      { id: 'ws2-conv', title: 'Second repo', workspace: 'RepoB', phase: 'IDLE', contextPct: 8, cache: 'cold', stall: 'none', inWorkspace: true },
+      { id: 'other-123', title: 'Other session', workspace: 'Dev', phase: 'LLM', contextPct: 40, cache: 'expiring', stall: 'none', inWorkspace: false }
+    ]
+  }
+  let active = wsOne
+  const view = await mount(panel, {
+    host: mockHost({
+      settings: { locale: 'en' },
+      requests: {
+        'monitor.quota': noQuota,
+        'monitor.exchangeRate': fallbackFx,
+        'monitor.checkVersion': idleVersion,
+        'monitor.snapshot': input => {
+          requests.push(input)
+          return {
+            ...active,
+            scope: input.scope ?? 'conversation',
+            requestedConversationId: input.conversationId ?? '',
+            conversationId: input.conversationId || active.conversationId
+          }
+        }
+      }
+    })
+  })
+  try {
+    const picker = { type: 'Select', label: 'Conversation' } as const
+    const options = view.find(picker)?.props.options as { value: string; label: string }[]
+    assert.equal(options[0]?.label, 'Auto: Main session')
+    assert.equal(options.find(o => o.value === 'ws2-conv')?.label, 'Second repo · RepoB')
+    assert.equal(view.find({ type: 'Button', text: 'Auto-follow' }), null)
+
+    await view.select(picker, 'other-123')
+    assert.ok(view.find({ type: 'Button', text: 'Auto-follow' }))
+    await view.press({ type: 'Button', text: 'Auto-follow' })
+    assert.equal(view.find({ type: 'Button', text: 'Auto-follow' }), null)
+    assert.deepEqual(requests.at(-1), { scope: 'conversation', forceRefresh: false })
+
+    await view.select(picker, 'other-123')
+    assert.ok(view.find({ type: 'Button', text: 'Auto-follow' }))
+    active = wsTwo
+    await view.post('monitor.updated', {
+      ...wsTwo,
+      requestedConversationId: 'other-123',
+      conversationId: 'other-123'
+    })
+    await setImmediate()
+    assert.equal(view.find({ type: 'Button', text: 'Auto-follow' }), null)
+    assert.deepEqual(requests.at(-1), { scope: 'conversation', forceRefresh: false })
   } finally {
     await dispose(view)
   }

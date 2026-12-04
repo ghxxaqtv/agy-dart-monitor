@@ -6,6 +6,7 @@ import {
 } from 'orca'
 import { currencyMode, formatMoney, formatMoneyRange } from './cost'
 import { DEFAULT_USD_TO_CNY } from './exchange-rate'
+import { isGreetingMode, isUpdateSource, type HandoffGreetingMode, type UpdateOptions, type UpdateSource } from './protocol'
 import type {
   AntigravityQuota, CacheWarmth, CostSummary, CurrencyMode, DoctorResponse, ExchangeRate, HandoffResponse, MonitorSnapshot, Scope, SearchResponse,
   SourceChunksResponse, Toggle, UpstreamVersionInfo
@@ -18,6 +19,7 @@ const automaticOption = '@auto'
 const tab = atom('overview')
 const locale = atom('auto')
 const currency = atom<CurrencyMode>('USD')
+const updateSource = atom<UpdateSource>('auto')
 const exchangeRate = atom<ExchangeRate | null>(null)
 const versionInfo = atom<UpstreamVersionInfo | null>(null)
 const versionBusy = atom(false)
@@ -33,6 +35,7 @@ const query = atom('')
 const results = atom<SearchResponse | null>(null)
 const chunks = atom<SourceChunksResponse | null>(null)
 const handoff = atom<HandoffResponse | null>(null)
+const customGreeting = atom<string | null>(null)
 const doctor = atom<DoctorResponse | null>(null)
 const confirm = atom<'maintenance' | 'purge' | null>(null)
 
@@ -73,7 +76,27 @@ function operationTarget() {
 function updateSnapshot(next: MonitorSnapshot): void {
   if (next.scope !== read(scope) || next.requestedConversationId !== read(selected)) return
   const previous = read(state)
+  const pinned = read(selected)
+  if (next.scope === 'conversation' && pinned &&
+      previous?.workspaceId && next.workspaceId && previous.workspaceId !== next.workspaceId &&
+      !next.sessions.some(s => s.id === pinned && s.inWorkspace === true)) {
+    set(selected, '')
+    set(state, null)
+    set(handoff, null)
+    set(results, null)
+    set(chunks, null)
+    set(confirm, null)
+    void plugin.request('monitor.snapshot', { scope: 'conversation', forceRefresh: false })
+      .then(updateSnapshot)
+      .catch(showError)
+    return
+  }
   if (previous?.pluginPath !== next.pluginPath) set(doctor, null)
+  if (previous?.pluginPath !== next.pluginPath || previous?.handoffGreeting?.mode !== next.handoffGreeting?.mode ||
+      previous?.handoffGreeting?.custom !== next.handoffGreeting?.custom) {
+    set(customGreeting, null)
+    set(handoff, null)
+  }
   if (previous?.pluginPath !== next.pluginPath ||
       (next.scope === 'conversation' && previous?.conversationId !== next.conversationId)) {
     set(handoff, null)
@@ -131,6 +154,10 @@ export function setup(ctx: PanelContext): void {
     if (!ctx.signal.aborted) set(locale, next === 'zh-CN' || next === 'en' ? next : 'auto')
   }
   let currencyRead = 0
+  const syncUpdateSource = async () => {
+    const next = await settings.get('updateSource').catch(() => 'auto')
+    if (!ctx.signal.aborted) set(updateSource, isUpdateSource(next) ? next : 'auto')
+  }
   const updateCurrency = async () => {
     const request = ++currencyRead
     const mode = currencyMode(await settings.get('currency').catch(() => undefined))
@@ -145,15 +172,17 @@ export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(settings.onDidChange(change => {
     if (change.key === 'locale') void updateLocale()
     if (change.key === 'currency') void updateCurrency()
+    if (change.key === 'updateSource') void syncUpdateSource()
   }))
-  void updateLocale()
   void updateCurrency()
   void run('refresh', async () => {
     const next = await plugin.request('monitor.snapshot', target(), { signal: ctx.signal })
     if (!ctx.signal.aborted) updateSnapshot(next)
   })
   void refreshQuota(false, ctx.signal)
-  void checkVersion('auto', false, ctx.signal)
+  void Promise.all([updateLocale(), syncUpdateSource()]).then(() => {
+    if (!ctx.signal.aborted) void checkVersion('auto', false, ctx.signal)
+  })
 }
 
 async function setCurrencyMode(next: CurrencyMode) {
@@ -165,11 +194,15 @@ async function setCurrencyMode(next: CurrencyMode) {
   }
 }
 
+function updateOptions(): UpdateOptions {
+  return { source: read(updateSource), lang: language() === 'zh-CN' ? 'zh' : 'en' }
+}
+
 async function checkVersion(mode: 'auto' | 'manual', fresh = false, signal?: AbortSignal) {
   if (read(versionBusy)) return
   set(versionBusy, true)
   try {
-    const info = await plugin.request('monitor.checkVersion', { mode, fresh }, { signal, timeoutMs: 15_000 })
+    const info = await plugin.request('monitor.checkVersion', { mode, fresh, ...updateOptions() }, { signal, timeoutMs: 15_000 })
     if (!signal?.aborted) set(versionInfo, info)
   } catch (err) {
     if (!signal?.aborted && mode === 'manual') {
@@ -207,7 +240,7 @@ async function updateUpstream(targetVersion: string) {
   set(error, '')
   set(notice, '')
   try {
-    const res = await plugin.request('monitor.updateUpstream', { version: targetVersion }, { timeoutMs: 60_000 })
+    const res = await plugin.request('monitor.updateUpstream', { version: targetVersion, ...updateOptions() }, { timeoutMs: 60_000 })
     if (!res.ok) throw new Error(res.error || l('Upstream update failed.', '上游插件更新失败。'))
     const installedVer = res.version || targetVersion
     set(updatedVersion, installedVer)
@@ -251,6 +284,15 @@ function generateHandoff(includeSafety = false) {
     const chosen = operationTarget()
     const briefTarget = chosen.scope === 'conversation' && !read(state)?.conversationId ? { scope: 'global' } : chosen
     set(handoff, await plugin.request('monitor.handoff', { ...briefTarget, includeSafety }))
+  })
+}
+
+function setHandoffGreeting(mode: HandoffGreetingMode, custom?: string) {
+  return run('greeting', async () => {
+    const greeting = await plugin.request('monitor.setHandoffGreeting', { mode, ...(custom === undefined ? {} : { custom }) })
+    const current = read(state)
+    if (current) updateSnapshot({ ...current, handoffGreeting: greeting })
+    set(customGreeting, null)
   })
 }
 
@@ -519,6 +561,11 @@ function EstimatedCost({ cost }: { cost: CostSummary }) {
 
 function Overview({ data }: { data: MonitorSnapshot }) {
   const { context, cache, performance, savings } = data
+  const unreported = count(cache.unreportedTurns ?? 0)
+  const hitRate = cache.hitRatePct === null ? '—' : pct(cache.hitRatePct)
+  const hitNote = !cache.unreportedTurns ? '' : cache.hitRatePct === null
+    ? l(' (' + unreported + ' unreported)', '（' + unreported + ' 轮未上报）')
+    : l(' (' + unreported + ' unreported excluded)', '（已排除 ' + unreported + ' 轮未上报）')
   const latest = performance.latest
   const labels: Record<string, string> = {
     user: l('User input', '用户输入'), thinking: l('Reasoning', '推理'),
@@ -534,7 +581,7 @@ function Overview({ data }: { data: MonitorSnapshot }) {
           key: String(index),
           cells: {
             turn: turn.turn,
-            hit: pct(turn.hitRatePct) + (turn.bust ? ' !' : ''),
+            hit: turn.hitRatePct === null ? '—' : pct(turn.hitRatePct) + (turn.bust ? ' !' : ''),
             tokens: count(turn.tokens),
             ttft: duration(perf?.ttftMs ?? null),
             speed: rate(perf?.genTokensPerSec ?? null),
@@ -561,11 +608,13 @@ function Overview({ data }: { data: MonitorSnapshot }) {
         <Stack gap="xs">
           <Row gap="xs" wrap justify="between">
             <Text weight="semibold">{context.windowTokens > 0
-              ? count(context.tokens) + ' / ' + count(context.windowTokens) + l(' tokens', ' 词元')
+              ? count(context.tokens) + ' / ' + count(context.effectiveWindowTokens ?? context.windowTokens) + l(' tokens', ' 词元')
               : l('No context reported', '暂无上下文数据')}</Text>
             {context.windowTokens > 0 && <Badge tone={context.percent >= 85 ? 'danger' : context.percent >= 70 ? 'warning' : 'accent'}>{pct(context.percent)}</Badge>}
           </Row>
           <Progress label={l('Context usage', '上下文用量')} labelHidden value={context.percent} />
+          {!!context.reservedOutputTokens && <Text size="xs" muted>{l('Window: ', '总窗口 ') + count(context.windowTokens) +
+            l(' (' + count(context.reservedOutputTokens) + ' reserved for output)', '（预留输出 ' + count(context.reservedOutputTokens) + '）')}</Text>}
           <Row gap="xs" wrap align="center">
             <Badge tone={warmthTone(cache.warmth)}>{warmth(cache.warmth)}</Badge>
             {cache.estimatedExpireTs > 0 && (
@@ -574,7 +623,7 @@ function Overview({ data }: { data: MonitorSnapshot }) {
           </Row>
           <KeyValue items={[
             { label: l('Model', '模型'), value: context.model || '—' },
-            { label: l('Cache hit rate', '缓存命中率'), value: pct(cache.hitRatePct) },
+            { label: l('Cache hit rate', '缓存命中率'), value: hitRate + hitNote },
             { label: l('Tail reprocess tokens', '尾部重处理词元'), value: count(cache.tailReprocessTokens) },
             ...(cache.shortGapColdCount > 0 || cache.shortGapChurn || cache.shortCliffSkipped ? [{
               label: l('Short-gap cold cliff', '短间隔冷崖'),
@@ -632,6 +681,8 @@ function Overview({ data }: { data: MonitorSnapshot }) {
 }
 
 function Sessions({ data }: { data: MonitorSnapshot }) {
+  const greeting = data.handoffGreeting
+  const custom = read(customGreeting) ?? greeting?.custom ?? ''
   const brief = read(handoff)
   const disabled = Boolean(read(busy))
   return (
@@ -641,7 +692,10 @@ function Sessions({ data }: { data: MonitorSnapshot }) {
           <List label={l('Tracked Sessions', '跟踪中的会话')}>
             {data.sessions.map(s => (
               <ListItem key={s.id} title={s.title} current={s.id === data.conversationId} disabled={disabled}
-                description={[s.workspace, s.phase, s.contextPct === null ? '' : pct(s.contextPct), warmth(s.cache), stallLabel(s.stall)].filter(Boolean).join(' · ')}
+                description={[
+                  s.inWorkspace ? l('Current workspace', '当前工作区') : s.workspace,
+                  s.phase, s.contextPct === null ? '' : pct(s.contextPct), warmth(s.cache), stallLabel(s.stall)
+                ].filter(Boolean).join(' · ')}
                 onPress={() => selectTarget('conversation', s.id)} />
             ))}
           </List>
@@ -649,6 +703,17 @@ function Sessions({ data }: { data: MonitorSnapshot }) {
       </Card>
       <Card title={l('Handoff & Rescue', '交接与抢救')}>
         <Stack gap="xs">
+          {greeting && <Select label={l('Handoff greeting', '交接称呼')} value={greeting.mode} disabled={disabled}
+            options={[
+              { value: 'baby', label: l('Sweetie (Default)', '宝宝（默认）') }, { value: 'partner', label: l('Partner', '伙伴') },
+              { value: 'wingman', label: l('Wingman', '战友') }, { value: 'none', label: l('None', '无称呼') },
+              { value: 'custom', label: l('Custom…', '自定义…') }
+            ]} onChange={value => { if (isGreetingMode(value)) return setHandoffGreeting(value) }} />}
+          {greeting?.mode === 'custom' && <Row wrap gap="xs">
+            <Input label={l('Custom greeting', '自定义称呼')} value={custom} maxLength={24} disabled={disabled}
+              onChange={value => set(customGreeting, value)} onSubmit={value => setHandoffGreeting('custom', value)} />
+            <Button size="sm" disabled={disabled} onPress={() => setHandoffGreeting('custom', custom)}>{l('Save', '保存')}</Button>
+          </Row>}
           <Row wrap gap="xs">
             <Button disabled={disabled} onPress={() => generateHandoff()}>{l('Generate Handoff Brief', '生成交接简报')}</Button>
             {brief?.markdown && <Button disabled={disabled} icon="download" variant="outline" onPress={saveHandoff}>{l('Save Handoff (.md)', '保存交接简报 (.md)')}</Button>}
@@ -713,6 +778,7 @@ function Search({ data }: { data: MonitorSnapshot }) {
 
 function Controls({ data }: { data: MonitorSnapshot }) {
   const diagnostic = read(doctor)
+  const loop = diagnostic?.eventLoop
   const armed = read(confirm)
   const disabled = Boolean(read(busy))
   const scopedDisabled = disabled || (data.scope === 'conversation' && !data.conversationId)
@@ -762,6 +828,15 @@ function Controls({ data }: { data: MonitorSnapshot }) {
       </Card>
       <Card title={l('agy-dart Updates', '上游插件更新')}>
         <Stack gap="xs">
+          <Select label={l('Update source', '更新来源')} value={read(updateSource)} disabled={disabled || read(versionBusy) || read(updatingUpstream)}
+            options={[
+              { value: 'auto', label: l('Auto', '自动') }, { value: 'official', label: l('Official', '官方直连') },
+              { value: 'cn', label: l('CN Mirror', '国内镜像') }
+            ]} onChange={value => run('updateSource', async () => {
+              if (!isUpdateSource(value)) return
+              await settings.set('updateSource', value)
+              set(updateSource, value)
+            })} />
           <Switch label={l('Auto-update agy-dart', '自动更新 agy-dart')} checked={data.autoUpdate.enabled}
             disabled={disabled || read(updatingUpstream)} onChange={toggleAutoUpdate} />
           <KeyValue items={[
@@ -804,6 +879,9 @@ function Controls({ data }: { data: MonitorSnapshot }) {
           <KeyValue items={[
             { label: l('Health', '健康状态'), value: diagnostic?.healthy ? l('Healthy', '健康') : diagnostic?.status || '—', tone: diagnostic ? diagnostic.healthy ? 'success' : 'warning' : 'neutral' },
             { label: l('SQLite version', 'SQLite 版本'), value: diagnostic?.sqliteVersion || '—' },
+            ...(loop ? [{ label: l('Event-loop lag', '事件循环延迟'), value:
+              'p50 / p95 / max: ' + [loop.p50Ms, loop.p95Ms, loop.maxMs].map(count).join(' / ') + ' ms' +
+              (loop.lastSlowPhase ? l(' · Last: ', ' · 最近：') + loop.lastSlowPhase + ' ' + count(loop.lastSlowMs) + ' ms' : '') }] : []),
             { label: l('DB / WAL size', 'DB / WAL 大小'), value: diagnostic ? bytes(diagnostic.dbSizeBytes) + ' / ' + bytes(diagnostic.walSizeBytes) : '—' },
             { label: l('Reclaimable space', '碎片可回收'), value: diagnostic ? bytes(diagnostic.reclaimableBytes) + ' (' + pct(diagnostic.reclaimablePct) + ')' : '—' },
             { label: l('Schema version', '架构版本'), value: diagnostic?.schemaVersion || '—' },
@@ -828,6 +906,10 @@ export default function Panel() {
   const status = data?.installed === false ? l('Not Installed', '未安装')
     : !data || data.error ? l('Offline', '离线')
     : data.protection.active ? l('Active', '保护中') : l('Paused', '已暂停')
+  const pinned = read(selected)
+  const autoTitle = data && !pinned && data.conversationId
+    ? data.sessions.find(s => s.id === data.conversationId)?.title || data.conversationId
+    : ''
   const tabValue = read(tab)
   return (
     <Stack gap="sm">
@@ -844,14 +926,24 @@ export default function Panel() {
             { value: 'global', label: l('Global', '全局') }
           ]}
           onChange={value => selectTarget(value as Scope, value === 'conversation' ? read(selected) : '')} />
-        {data && currentScope === 'conversation' && (data.sessions.length > 1 || read(selected)) && (
-          <Select label={l('Conversation', '会话')} value={read(selected) || automaticOption} disabled={disabled}
+        {data && currentScope === 'conversation' && (data.sessions.length > 1 || pinned) && (
+          <Select label={l('Conversation', '会话')} value={pinned || automaticOption} disabled={disabled}
             options={[
-              { value: automaticOption, label: l('Automatic', '自动选择') },
-              ...data.sessions.map(session => ({ value: session.id, label: session.title })),
-              ...(read(selected) && !data.sessions.some(s => s.id === read(selected)) ? [{ value: read(selected), label: read(selected) }] : [])
+              { value: automaticOption, label: autoTitle ? l('Auto: ', '自动：') + autoTitle : l('Automatic', '自动选择') },
+              ...data.sessions.map(session => ({
+                value: session.id,
+                label: session.inWorkspace === false && session.workspace
+                  ? session.title + ' · ' + session.workspace
+                  : session.title
+              })),
+              ...(pinned && !data.sessions.some(s => s.id === pinned) ? [{ value: pinned, label: pinned }] : [])
             ]}
             onChange={id => selectTarget('conversation', id === automaticOption ? '' : id)} />
+        )}
+        {currentScope === 'conversation' && pinned && (
+          <Button size="sm" variant="outline" disabled={disabled} onPress={() => selectTarget('conversation', '')}>
+            {l('Auto-follow', '自动跟随')}
+          </Button>
         )}
         <IconButton label={l('Refresh', '刷新')} icon="refresh" disabled={disabled} onPress={() => run('refresh', () => refresh(true))} />
         {data?.installed && !data.error && (
