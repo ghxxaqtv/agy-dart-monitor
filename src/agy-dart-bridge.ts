@@ -139,12 +139,24 @@ export function supportsCompactDb(version: string): boolean {
   return major > 1 || (major === 1 && minor >= 10)
 }
 
-export function supportsUpdateSource(version: string): boolean {
+function supportsSemverAtLeast(version: string, minMajor: number, minMinor: number, minPatch: number): boolean {
   const match = /^v?(\d+)\.(\d+)\.(\d+)(-[\w.-]+)?(?:\+[\w.-]+)?$/i.exec(version.trim())
   if (!match) return false
-  const [, major, minor, patch, prerelease] = match
-  return Number(major) > 1 || (Number(major) === 1 &&
-    (Number(minor) > 14 || (Number(minor) === 14 && (Number(patch) > 0 || !prerelease))))
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  const patch = Number(match[3])
+  const prerelease = match[4]
+  if (major !== minMajor) return major > minMajor
+  if (minor !== minMinor) return minor > minMinor
+  return patch > minPatch || (patch === minPatch && !prerelease)
+}
+
+export function supportsUpdateSource(version: string): boolean {
+  return supportsSemverAtLeast(version, 1, 14, 0)
+}
+
+export function supportsHandoffPrompt(version: string): boolean {
+  return supportsSemverAtLeast(version, 1, 21, 1)
 }
 
 function isShallowRoot(dir: string): boolean {

@@ -6,9 +6,9 @@ import { DatabaseSync } from 'node:sqlite'
 import { mock } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
-import { bindRoutes, openBridge, supportsUpdateSource, workspaceConversation } from './agy-dart-bridge'
+import { bindRoutes, openBridge, supportsHandoffPrompt, supportsUpdateSource, workspaceConversation } from './agy-dart-bridge'
 import { fallbackExchangeRate, FX_TTL_MS } from './exchange-rate'
-import { emptyPerformance, normalizeDoctor, normalizeHandoff, normalizeSearch, normalizeSnapshot, type Row } from './normalize'
+import { emptyPerformance, normalizeDoctor, normalizeHandoff, normalizeSearch, normalizeSnapshot, normalizeUpdateResult, type Row } from './normalize'
 import type { AntigravityQuota, ExchangeRate, PerformanceSummary, PerformanceTurn } from './protocol'
 import * as main from './worker'
 
@@ -788,6 +788,138 @@ test('tracks most recently active same-workspace session without bouncing back t
     ]
     const working = await worker.request('monitor.snapshot', { forceRefresh: true })
     assert.equal(working.conversationId, 'conv-done')
+  } finally {
+    await worker.deactivate()
+    main.setBridgeFactoryForTesting()
+  }
+})
+
+test('clears stored quota and backs off for 5 minutes on unavailable errors', async () => {
+  let reads = 0
+  let nextResult: AntigravityQuota = { available: false, unavailable: true, items: [], fetchedAt: 0, error: 'Account ineligible' }
+  main.setQuotaReaderForTesting(() => {
+    reads++
+    return nextResult
+  })
+  mock.timers.enable({ apis: ['Date'] })
+  mock.timers.setTime(1_790_000_000_000)
+  const host = mockHost({
+    settings: { agyDartPluginPath: '__nonexistent_agy_dart_path__' },
+    storage: { 'antigravity.quota': { ...quotaSample, fetchedAt: 1_789_999_000_000 } }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const first = await worker.request('monitor.quota', {})
+    assert.deepEqual(first, { available: false, unavailable: true, items: [], fetchedAt: 0, error: 'Account ineligible' })
+    assert.equal(reads, 1)
+    assert.equal(host.data().storage['antigravity.quota'], undefined)
+
+    const backedOff = await worker.request('monitor.quota', {})
+    assert.deepEqual(backedOff, first)
+    assert.equal(reads, 1)
+
+    nextResult = { ...quotaSample, fetchedAt: 1_790_000_010_000 }
+    const forced = await worker.request('monitor.quota', { forceRefresh: true })
+    assert.deepEqual(forced, nextResult)
+    assert.equal(reads, 2)
+    assert.deepEqual(host.data().storage['antigravity.quota'], nextResult)
+  } finally {
+    await worker.deactivate()
+    main.setQuotaReaderForTesting()
+    mock.timers.reset()
+  }
+})
+
+test('normalizes compaction advice, idle wakeup guard, releaseChanged updates, and handoff prompt mode', async () => {
+  const emptyNorm = normalizeSnapshot({
+    scope: 'conversation', pluginPath: '', requestedConversationId: '', conversationId: id,
+    diag: { compactAdvice: 'none', compactionCount: 0, idleWakeupProtection: { idleWakeupBlockedCount: 0 } }
+  })
+  assert.equal(emptyNorm.context.compactAdvice, undefined)
+  assert.equal(emptyNorm.context.compactionCount, undefined)
+  assert.equal(emptyNorm.savings.idleWakeup, undefined)
+
+  const activeNorm = normalizeSnapshot({
+    scope: 'conversation', pluginPath: '', requestedConversationId: '', conversationId: id,
+    diag: {
+      compactAdvice: 'handoff_fresh_window',
+      compactionCount: 2,
+      postCompactRetentionRatio: .486,
+      idleWakeupProtection: {
+        idleWakeupBlockedCount: 3,
+        idleWakeupObservedCount: 1,
+        idleWakeupSpinFallbackCount: 1,
+        idleWakeupSavedTokens: 120_000,
+        idleWakeupSavedUsd: .36,
+        daemonPromotedCount: 2
+      }
+    }
+  })
+  assert.equal(activeNorm.context.compactAdvice, 'handoff_fresh_window')
+  assert.equal(activeNorm.context.compactionCount, 2)
+  assert.equal(activeNorm.context.postCompactRetentionPct, 48.6)
+  assert.deepEqual(activeNorm.savings.idleWakeup, {
+    blocked: 3, observed: 1, spinFallback: 1, savedTokens: 120_000, savedUsd: .36, daemonPromoted: 2
+  })
+
+  const relChanged = normalizeUpdateResult({
+    ok: false, status: 'error', reason: 'releaseChanged', currentVersion: '1.20.6',
+    latestRelease: { currentVersion: '1.20.6', latestVersion: '1.21.6', releaseTag: 'v1.21.6', releaseUrl: 'https://example.test/v1.21.6' }
+  }, '1.20.6')
+  assert.equal(relChanged.ok, false)
+  assert.equal(relChanged.reason, 'releaseChanged')
+  assert.equal(relChanged.latestRelease?.status, 'update')
+  assert.equal(relChanged.latestRelease?.latestVersion, '1.21.6')
+
+  const already = normalizeUpdateResult({ ok: false, status: 'error', reason: 'releaseChanged', alreadyCurrent: true }, '1.21.6')
+  assert.equal(already.alreadyCurrent, true)
+  assert.equal(already.currentVersion, '1.21.6')
+
+  const huge = '文'.repeat(6000)
+  const boundedPrompt = normalizeHandoff({ markdown: '# Brief', handoffPrompt: { zh: huge, en: 'Short EN' } }, 'prompt')
+  assert.equal(boundedPrompt.mode, 'prompt')
+  assert.equal(boundedPrompt.truncated, true)
+  assert.ok(Buffer.byteLength(boundedPrompt.promptZh ?? '') < 16 * 1024)
+  assert.equal(boundedPrompt.promptEn, 'Short EN')
+
+  for (const version of ['', '1.21.0', '1.21.1-rc.1']) assert.equal(supportsHandoffPrompt(version), false)
+  for (const version of ['v1.21.1', '1.21.6', '1.22.0', '2.0.0']) assert.equal(supportsHandoffPrompt(version), true)
+
+  let installed = '1.21.0'
+  let routeVersion = '1.21.0'
+  const calls: Row[] = []
+  main.setBridgeFactoryForTesting(async () => ({
+    get version() { return installed },
+    get routeVersion() { return routeVersion },
+    close() {}, listSources: async () => [],
+    request: async (route, body = {}) => {
+      if (route === 'watchdog') return { current: { conversationId: id, cwd: 'D:/dev' }, sessions: [] }
+      if (route === 'handoff') {
+        calls.push(body)
+        return {
+          ok: true, markdown: '# Brief', summary: 'Done', truncated: false, hasSafetyContext: false,
+          handoffPrompt: { zh: '中文交接指令', en: 'English handoff prompt' }
+        }
+      }
+      return {}
+    }
+  }))
+  const worker = await mountWorker(main, { host: mockHost({ results: focus }) })
+  try {
+    await assert.rejects(worker.request('monitor.handoff', { mode: 'bad' as never }), /Invalid handoff mode/)
+    await assert.rejects(worker.request('monitor.handoff', { scope: 'global', mode: 'prompt' }), /active conversation/)
+    await assert.rejects(worker.request('monitor.handoff', { mode: 'prompt' }), /1\.21\.1/)
+    installed = '1.21.6'
+    await assert.rejects(worker.request('monitor.handoff', { mode: 'prompt' }), /1\.21\.1/)
+    routeVersion = '1.21.1'
+    const promptRes = await worker.request('monitor.handoff', { mode: 'prompt', includeSafety: true })
+    assert.equal(promptRes.mode, 'prompt')
+    assert.equal(promptRes.promptZh, '中文交接指令')
+    assert.equal(promptRes.promptEn, 'English handoff prompt')
+    assert.deepEqual(calls.at(-1), {
+      scope: 'conversation', conversationId: id, conversationConfirmed: true, cwd: 'D:/dev',
+      mode: 'agent', includeHandoffPrompt: true, includeSafety: true, maxBytes: 15_000
+    })
   } finally {
     await worker.deactivate()
     main.setBridgeFactoryForTesting()

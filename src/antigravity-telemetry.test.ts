@@ -3,8 +3,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { assert, test } from 'orca/testing'
-import { parseQuota, readQuota } from './antigravity-quota'
-import { readPerformance } from './antigravity-telemetry'
+import { buildQuotaExecEnv, isUnavailableQuotaError, parseQuota, readQuota, resolveAgyBinary } from './antigravity-quota'
+import { readPerformance, resolveAntigravityHomes } from './antigravity-telemetry'
 import { emptyPerformance } from './normalize'
 
 const start = 1_790_000_000_000
@@ -141,5 +141,111 @@ test('does not invoke the quota CLI in check mode', async () => {
   } finally {
     if (previous === undefined) delete process.env.AGY_DART_DISABLE_QUOTA_CLI
     else process.env.AGY_DART_DISABLE_QUOTA_CLI = previous
+  }
+})
+
+test('hardens quota env, binary discovery, unavailable classification, and Antigravity 2.36 paths', async () => {
+  const execEnv = buildQuotaExecEnv({
+    PATH: 'C:\\bin',
+    agy_cli_disable_auto_update: 'false',
+    AGY_CLI_DISABLE_AUTO_UPDATE: '0',
+    DROP_ME: undefined
+  })
+  assert.equal(execEnv.AGY_CLI_DISABLE_AUTO_UPDATE, 'true')
+  assert.equal(Object.keys(execEnv).filter(k => k.toUpperCase() === 'AGY_CLI_DISABLE_AUTO_UPDATE').length, 1)
+  assert.equal('DROP_ME' in execEnv, false)
+
+  const fileStat = () => ({ isFile: () => true }) as ReturnType<typeof import('node:fs').statSync>
+  const winFiles = new Set([
+    'c:\\users\\me\\appdata\\local\\programs\\agy\\agy.exe',
+    'c:\\custom\\agy.exe',
+    'd:\\quoted\\agy.exe'
+  ])
+  const winStat = ((p: string) => {
+    if (!winFiles.has(p.toLowerCase())) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+    return fileStat()
+  }) as unknown as typeof import('node:fs').statSync
+  assert.equal(resolveAgyBinary({
+    platform: 'win32',
+    env: { AGY_DART_AGY_BIN: 'C:\\custom\\agy.exe', Path: '"D:\\quoted"' },
+    statSync: winStat
+  }), 'C:\\custom\\agy.exe')
+  assert.equal(resolveAgyBinary({
+    platform: 'win32',
+    env: { AGY_DART_AGY_BIN: 'C:\\missing\\agy.exe', Path: '"D:\\quoted"' },
+    statSync: winStat
+  }), '')
+  assert.equal(resolveAgyBinary({
+    platform: 'win32',
+    env: { Path: '"D:\\quoted";C:\\empty' },
+    statSync: winStat
+  }), 'D:\\quoted\\agy.exe')
+  assert.equal(resolveAgyBinary({
+    platform: 'win32',
+    env: { LOCALAPPDATA: 'C:\\Users\\me\\AppData\\Local' },
+    homeDir: 'C:\\Users\\me',
+    statSync: winStat
+  }), 'C:\\Users\\me\\AppData\\Local\\Programs\\agy\\agy.exe')
+
+  const posixFiles = new Set(['/home/me/.gemini/bin/agy'])
+  assert.equal(resolveAgyBinary({
+    platform: 'linux',
+    env: {},
+    homeDir: '/home/me',
+    statSync: ((p: string) => {
+      if (!posixFiles.has(p)) throw new Error('ENOENT')
+      return fileStat()
+    }) as unknown as typeof import('node:fs').statSync,
+    accessSync: ((p: string) => {
+      if (p !== '/home/me/.gemini/bin/agy') throw new Error('EACCES')
+    }) as unknown as typeof import('node:fs').accessSync
+  }), '/home/me/.gemini/bin/agy')
+
+  const longDenial = 'x'.repeat(140) + ' not currently available in your location'
+  assert.equal(isUnavailableQuotaError(longDenial), true)
+  assert.equal(isUnavailableQuotaError('Eligibility check failed for workspace account'), true)
+  assert.equal(isUnavailableQuotaError('Network connection timed out'), false)
+
+  assert.deepEqual(
+    resolveAntigravityHomes(undefined, {
+      ANTIGRAVITY_HOME: '\\\\server\\share\\home',
+      ANTIGRAVITY_GEMINI_DIR: 'relative/path'
+    }, 'C:\\Users\\me', 'win32'),
+    ['C:\\Users\\me\\.gemini\\antigravity-cli']
+  )
+  assert.deepEqual(
+    resolveAntigravityHomes(undefined, {
+      ANTIGRAVITY_HOME: '/opt/agy-home',
+      ANTIGRAVITY_GEMINI_DIR: '/var/lib/gemini'
+    }, '/home/me', 'linux'),
+    ['/opt/agy-home', '/var/lib/gemini/antigravity-cli', '/home/me/.gemini/antigravity-cli']
+  )
+
+  const geminiDir = mkdtempSync(join(tmpdir(), 'agy-gemini-dir-'))
+  const prevHome = process.env.ANTIGRAVITY_HOME
+  const prevGemini = process.env.ANTIGRAVITY_GEMINI_DIR
+  try {
+    const cliRoot = join(geminiDir, 'antigravity-cli')
+    const convDir = join(cliRoot, 'conversations')
+    mkdirSync(convDir, { recursive: true })
+    const db = new DatabaseSync(join(convDir, 'conv-236.db'))
+    try {
+      db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, metadata BLOB NOT NULL)')
+      db.prepare('INSERT INTO steps VALUES (?, ?, ?)').run(5, 15, metadata(start, 200, 1000, 100, 20, 80))
+    } finally {
+      db.close()
+    }
+    delete process.env.ANTIGRAVITY_HOME
+    process.env.ANTIGRAVITY_GEMINI_DIR = geminiDir
+    const perf = await readPerformance('conv-236')
+    assert.equal(perf.available, true)
+    assert.equal(perf.turns, 1)
+    assert.equal(perf.totalOutputTokens, 100)
+  } finally {
+    if (prevHome === undefined) delete process.env.ANTIGRAVITY_HOME
+    else process.env.ANTIGRAVITY_HOME = prevHome
+    if (prevGemini === undefined) delete process.env.ANTIGRAVITY_GEMINI_DIR
+    else process.env.ANTIGRAVITY_GEMINI_DIR = prevGemini
+    rmSync(geminiDir, { recursive: true, force: true })
   }
 })

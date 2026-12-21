@@ -624,3 +624,149 @@ test('shows auto-followed title, offers auto-follow reset when pinned, and unpin
     await dispose(view)
   }
 })
+
+test('renders compaction advice, idle wake-up guard savings, handoff prompts, and unavailable quota clearing', async () => {
+  const handoffCalls: unknown[] = []
+  let handoffResponse: Record<string, unknown> = {
+    markdown: '# Brief', summary: '', truncated: false, hasSafetyContext: false,
+    mode: 'prompt', promptZh: '中文交接指令', promptEn: 'English handoff prompt'
+  }
+  let quotaCalls = 0
+  const richSnapshot: MonitorSnapshot = {
+    ...snapshot,
+    context: { ...snapshot.context, compactAdvice: 'handoff_fresh_window', compactionCount: 2, postCompactRetentionPct: 48.5 },
+    savings: {
+      ...snapshot.savings,
+      idleWakeup: { blocked: 4, observed: 1, spinFallback: 1, savedTokens: 80_000, savedUsd: .25, daemonPromoted: 2 }
+    }
+  }
+  const view = await mount(panel, {
+    host: mockHost({
+      settings: { locale: 'en', currency: 'USD' },
+      results: { 'files.saveAs': { status: 'saved' } },
+      requests: {
+        'monitor.snapshot': richSnapshot,
+        'monitor.quota': input => {
+          quotaCalls++
+          return input.forceRefresh
+            ? { available: false, unavailable: true, items: [], fetchedAt: 0, error: 'Eligibility check failed' }
+            : quota
+        },
+        'monitor.exchangeRate': { usdToCny: 8, fetchedAt: Date.now(), source: 'live' },
+        'monitor.checkVersion': idleVersion,
+        'monitor.handoff': input => {
+          handoffCalls.push(input)
+          return handoffResponse
+        }
+      }
+    })
+  })
+  try {
+    const overviewTree = JSON.stringify(view.tree())
+    assert.match(overviewTree, /Compactions.*2 · retained 48\.5%/)
+    assert.match(overviewTree, /Idle wake-up guard.*4 blocked · 80,000 tokens · ~\$0\.25 · 2 daemon · 1 cooldown/)
+    assert.ok(view.find({ type: 'Callout', label: 'Fresh Window Recommended' }))
+
+    await view.toggle({ type: 'Collapsible', label: 'Estimated Cost' })
+    await view.press({ type: 'Button', text: 'CNY (¥)' })
+    assert.match(JSON.stringify(view.tree()), /Idle wake-up guard.*~¥2\.00/)
+
+    await view.press({ type: 'Button', text: 'Refresh' })
+    assert.equal(quotaCalls, 2)
+    assert.equal(view.find({ type: 'Badge', text: '84% left' }), null)
+    assert.ok(view.find({ text: 'Antigravity quota is unavailable.' }))
+    assert.ok(view.find({ text: 'Quota refresh failed · Eligibility check failed' }))
+
+    await view.press({ type: 'Button', text: 'Open Handoff' })
+    assert.equal(view.valueOf(tabs), 'sessions')
+    await view.press({ type: 'Button', text: 'Generate Handoff Prompt' })
+    assert.deepEqual(handoffCalls.at(-1), { scope: 'conversation', conversationId: 'live-123', includeSafety: false, mode: 'prompt' })
+    assert.equal(view.find({ label: 'Handoff Prompt' })?.props.code, 'English handoff prompt')
+    await view.press({ type: 'Button', text: 'Save Prompt (.md)' })
+
+    handoffResponse = { markdown: '# Fallback Brief', summary: '', truncated: false, hasSafetyContext: false, mode: 'prompt' }
+    await view.press({ type: 'Button', text: 'Generate Handoff Prompt' })
+    assert.ok(view.find({ text: /No confirmed session anchors yet/ }))
+    assert.equal(view.find({ label: 'Handoff Brief' })?.props.code, '# Fallback Brief')
+
+    await view.post('monitor.updated', { ...richSnapshot, context: { ...richSnapshot.context, compactAdvice: 'high_reasoning_purify' } })
+    await view.select(tabs, 'overview')
+    assert.ok(view.find({ type: 'Callout', label: 'High-Reasoning Context Cleanup' }))
+
+    await view.post('monitor.updated', { ...richSnapshot, context: { ...richSnapshot.context, compactAdvice: 'delay_hot_cache' } })
+    assert.match(JSON.stringify(view.tree()), /Compaction advice.*Hot cache · delay \/compact.*success/)
+  } finally {
+    await dispose(view)
+  }
+})
+
+test('recovers in-place from releaseChanged updates and rechecks on update source change', async () => {
+  let checkCount = 0
+  let updateMode: 'latest' | 'current' | 'bare' = 'latest'
+  const calls: [string, unknown][] = []
+  const view = await mount(panel, {
+    host: mockHost({
+      settings: { locale: 'en', updateSource: 'auto' },
+      requests: {
+        'monitor.snapshot': { ...snapshot, version: '1.20.6' },
+        'monitor.quota': noQuota,
+        'monitor.exchangeRate': fallbackFx,
+        'monitor.checkVersion': input => {
+          checkCount++
+          calls.push(['check', input])
+          return {
+            status: 'update', currentVersion: '1.20.6', latestVersion: checkCount === 1 ? '1.21.5' : '1.21.6',
+            releaseTag: checkCount === 1 ? 'v1.21.5' : 'v1.21.6', releaseUrl: '', publishedAt: '', hasVerifiedAsset: true, reason: '', error: ''
+          }
+        },
+        'monitor.updateUpstream': input => {
+          calls.push(['update', input])
+          if (updateMode === 'latest') {
+            return {
+              ok: false, status: 'error', previousVersion: '1.20.6', version: '', releaseTag: '', releaseUrl: '',
+              reason: 'releaseChanged', error: 'releaseChanged',
+              latestRelease: {
+                status: 'update', currentVersion: '1.20.6', latestVersion: '1.21.6',
+                releaseTag: 'v1.21.6', releaseUrl: '', publishedAt: '', hasVerifiedAsset: false, reason: '', error: ''
+              }
+            }
+          }
+          if (updateMode === 'current') {
+            return {
+              ok: false, status: 'error', previousVersion: '1.20.6', version: '', releaseTag: '', releaseUrl: '',
+              reason: 'releaseChanged', alreadyCurrent: true, currentVersion: '1.20.6', error: 'releaseChanged'
+            }
+          }
+          return {
+            ok: false, status: 'error', previousVersion: '1.20.6', version: '', releaseTag: '', releaseUrl: '',
+            reason: 'releaseChanged', error: 'releaseChanged'
+          }
+        }
+      }
+    })
+  })
+  try {
+    assert.ok(view.find({ type: 'Button', text: 'Update to v1.21.5' }))
+    await view.select(tabs, 'controls')
+    await view.select({ label: 'Update source' }, 'cn')
+    assert.deepEqual(calls.at(-1), ['check', { mode: 'manual', fresh: true, source: 'cn', lang: 'en' }])
+    assert.ok(view.find({ type: 'Button', text: 'Update to v1.21.6' }))
+
+    await view.press({ type: 'Button', text: 'Update to v1.21.6' })
+    assert.ok(view.find({ text: /Newer release v1\.21\.6 is available/ }))
+    assert.equal(view.find({ type: 'Callout', label: 'Request failed' }), null)
+
+    updateMode = 'current'
+    await view.press({ type: 'Button', text: 'Update to v1.21.6' })
+    assert.ok(view.find({ text: 'agy-dart is already up to date.' }))
+    assert.match(JSON.stringify(view.tree()), /Update status.*Up to date.*success/)
+
+    updateMode = 'bare'
+    await view.press({ type: 'Button', text: 'Check for Updates' })
+    await view.press({ type: 'Button', text: 'Update to v1.21.6' })
+    assert.equal(calls.at(-1)?.[0], 'check')
+    assert.match(JSON.stringify(view.tree()), /Update status.*v1\.21\.6 available/)
+  } finally {
+    await dispose(view)
+  }
+})

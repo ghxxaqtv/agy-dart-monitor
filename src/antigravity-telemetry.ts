@@ -1,6 +1,6 @@
 import { statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, posix, win32 } from 'node:path'
 import { conversation, emptyPerformance, recentPerformanceLimit } from './normalize'
 import type { PerformanceSummary, PerformanceTurn } from './protocol'
 
@@ -106,16 +106,60 @@ function summarize(turns: PerformanceTurn[]): PerformanceSummary {
 
 const memo = new Map<string, { signature: string; summary: PerformanceSummary }>()
 
+function strictAbsoluteDir(raw: unknown, platform: NodeJS.Platform): string {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.includes('\0') || /^[\\/]{2}/.test(trimmed)) return ''
+  const pathApi = platform === 'win32' ? win32 : posix
+  if (platform === 'win32' ? !/^[A-Za-z]:[\\/]/.test(trimmed) : !pathApi.isAbsolute(trimmed)) return ''
+  const resolved = pathApi.resolve(trimmed)
+  return /^[\\/]{2}/.test(resolved) ? '' : resolved
+}
+
+export function resolveAntigravityHomes(
+  explicitHome?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir = homedir(),
+  platform: NodeJS.Platform = process.platform
+): string[] {
+  if (typeof explicitHome === 'string' && explicitHome.trim()) return [explicitHome]
+  const pathApi = platform === 'win32' ? win32 : posix
+  const geminiDir = strictAbsoluteDir(env.ANTIGRAVITY_GEMINI_DIR, platform)
+  const candidates = [
+    strictAbsoluteDir(env.ANTIGRAVITY_HOME, platform),
+    geminiDir ? pathApi.join(geminiDir, 'antigravity-cli') : '',
+    homeDir ? pathApi.join(homeDir, '.gemini', 'antigravity-cli') : ''
+  ].filter(Boolean)
+  const seen = new Set<string>()
+  const unique: string[] = []
+  for (const dir of candidates) {
+    const key = platform === 'win32' ? dir.toLowerCase() : dir
+    if (seen.has(key)) continue
+    seen.add(key)
+    unique.push(dir)
+  }
+  return unique
+}
+
 export async function readPerformance(
   conversationId: string,
-  antigravityHome = process.env.ANTIGRAVITY_HOME || join(homedir(), '.gemini', 'antigravity-cli')
+  antigravityHome?: string
 ): Promise<PerformanceSummary> {
   const id = conversation(conversationId)
   if (!id) return emptyPerformance
-  const dbPath = join(antigravityHome, 'conversations', id + '.db')
   try {
-    const dbStat = statSync(dbPath, { throwIfNoEntry: false })
-    if (!dbStat?.isFile()) return emptyPerformance
+    let dbPath = ''
+    let dbStat: ReturnType<typeof statSync> | undefined
+    for (const root of resolveAntigravityHomes(antigravityHome)) {
+      const candidate = join(root, 'conversations', id + '.db')
+      const st = statSync(candidate, { throwIfNoEntry: false })
+      if (st?.isFile()) {
+        dbPath = candidate
+        dbStat = st
+        break
+      }
+    }
+    if (!dbPath || !dbStat) return emptyPerformance
     const wal = statSync(dbPath + '-wal', { throwIfNoEntry: false })
     const signature = [dbStat.mtimeMs, dbStat.size, wal?.mtimeMs, wal?.size].join(':')
     const prior = memo.get(dbPath)

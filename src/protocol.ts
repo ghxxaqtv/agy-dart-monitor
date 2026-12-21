@@ -40,6 +40,22 @@ export type UpstreamAutoUpdate = {
   source: string
   notice: UpstreamAutoUpdateNotice | null
 }
+export type CompactAdvice =
+  | 'none'
+  | 'delay_hot_cache'
+  | 'opportunistic_cold_compact'
+  | 'high_reasoning_purify'
+  | 'critical_compact'
+  | 'handoff_fresh_window'
+export type HandoffMode = 'full' | 'prompt'
+export type IdleWakeupSummary = {
+  blocked: number
+  observed: number
+  spinFallback: number
+  savedTokens: number
+  savedUsd: number
+  daemonPromoted: number
+}
 export type UpstreamUpdateResult = {
   ok: boolean
   status: 'updated' | 'error'
@@ -47,6 +63,10 @@ export type UpstreamUpdateResult = {
   version: string
   releaseTag: string
   releaseUrl: string
+  reason?: string
+  currentVersion?: string
+  alreadyCurrent?: boolean
+  latestRelease?: UpstreamVersionInfo
   error?: string
 }
 export type CostSummary = {
@@ -107,7 +127,7 @@ export type QuotaItem = {
   usedPct: number
   resetAtTs: number | null
 }
-export type AntigravityQuota = { available: boolean; items: QuotaItem[]; fetchedAt: number; error?: string }
+export type AntigravityQuota = { available: boolean; unavailable?: boolean; items: QuotaItem[]; fetchedAt: number; error?: string }
 
 export type MonitorSnapshot = {
   installed: boolean
@@ -120,7 +140,10 @@ export type MonitorSnapshot = {
   workspaceId?: string
   workspaceName?: string
   protection: { active: boolean; cliFilter: boolean; readDedup: boolean; cutoffBytes: number }
-  context: { tokens: number; windowTokens: number; effectiveWindowTokens?: number; reservedOutputTokens?: number; percent: number; model: string }
+  context: {
+    tokens: number; windowTokens: number; effectiveWindowTokens?: number; reservedOutputTokens?: number; percent: number; model: string
+    compactAdvice?: CompactAdvice; compactionCount?: number; postCompactRetentionPct?: number
+  }
   cache: {
     warmth: CacheWarmth; estimatedExpireTs: number; hitRatePct: number | null; tailReprocessTokens: number
     unreportedTurns?: number; reportedTurns?: number
@@ -132,6 +155,7 @@ export type MonitorSnapshot = {
     bytes: number; tokens: number; percent: number
     cliFilterBytes: number; readDedupBytes: number; fastToolsBytes: number
     interceptions: number; sources: number; chunks: number
+    idleWakeup?: IdleWakeupSummary
   }
   composition: { kind: string; tokens: number; percent: number }[]
   recentTurns: { turn: number; stepIndex?: number; tokens: number; hitRatePct: number | null; cacheReadReported?: boolean; tool: string; bust: boolean }[]
@@ -167,6 +191,9 @@ export type HandoffResponse = {
   summary: string
   truncated: boolean
   hasSafetyContext: boolean
+  mode?: HandoffMode
+  promptZh?: string
+  promptEn?: string
 }
 export type ActionResponse = { ok: boolean; error?: string; deleted: number; reclaimedBytes: number }
 export type DoctorResponse = {
@@ -196,7 +223,7 @@ declare module 'orca' {
     'monitor.setCutoff': { input: Target & { cutoffBytes: number }; output: MonitorSnapshot }
     'monitor.search': { input: Target & { query: string; sourceId?: string }; output: SearchResponse }
     'monitor.sourceChunks': { input: { sourceId: string }; output: SourceChunksResponse }
-    'monitor.handoff': { input: Target & { includeSafety?: boolean }; output: HandoffResponse }
+    'monitor.handoff': { input: Target & { includeSafety?: boolean; mode?: HandoffMode }; output: HandoffResponse }
     'monitor.setHandoffGreeting': { input: { mode: HandoffGreetingMode; custom?: string }; output: HandoffGreeting }
     'monitor.maintenance': { input: Target & { action: 'purge' | 'maintenance' | 'compact' }; output: ActionResponse }
     'monitor.watchdogAction': { input: Target & { action: string }; output: MonitorSnapshot }

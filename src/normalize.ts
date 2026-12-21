@@ -1,5 +1,9 @@
 
-import type { CacheWarmth, DoctorResponse, HandoffResponse, MonitorSnapshot, PerformanceSummary, SafetySeverity, Scope, SearchResponse, Session, SourceChunksResponse, UpstreamAutoUpdate, UpstreamUpdateResult, UpstreamVersionInfo } from './protocol'
+import type {
+  CacheWarmth, CompactAdvice, DoctorResponse, HandoffMode, HandoffResponse, IdleWakeupSummary, MonitorSnapshot,
+  PerformanceSummary, SafetySeverity, Scope, SearchResponse, Session, SourceChunksResponse, UpstreamAutoUpdate,
+  UpstreamUpdateResult, UpstreamVersionInfo
+} from './protocol'
 import { computeCost } from './cost'
 import { isGreetingMode, type HandoffGreeting } from './protocol'
 
@@ -62,6 +66,15 @@ function expiryFor(diag: Row): number {
   const ttlMs = num(diag.cacheTtlSec) * 1000
   return Number.isFinite(plannerTs) && ttlMs > 0
     ? plannerTs + ttlMs : num(row(diag.ttlKeepalive).estimatedExpireTs)
+}
+
+const validCompactAdvices = new Set<CompactAdvice>([
+  'delay_hot_cache', 'opportunistic_cold_compact', 'high_reasoning_purify', 'critical_compact', 'handoff_fresh_window'
+])
+
+function compactAdviceOf(value: unknown): CompactAdvice | undefined {
+  return typeof value === 'string' && validCompactAdvices.has(value as CompactAdvice)
+    ? value as CompactAdvice : undefined
 }
 
 export const recentPerformanceLimit = 15
@@ -158,6 +171,22 @@ export function normalizeSnapshot({
   const shortGap = row(diag.shortGapColdSummary)
   const keepalive = row(diag.ttlKeepalive)
   const wdKeepalive = row(watchdog.ttlKeepalive)
+  const compactAdvice = compactAdviceOf(diag.compactAdvice)
+  const compactionCount = Math.max(0, Math.floor(num(diag.compactionCount)))
+  const postCompactRetentionPct = compactionCount > 0 && typeof diag.postCompactRetentionRatio === 'number' &&
+    Number.isFinite(diag.postCompactRetentionRatio) && diag.postCompactRetentionRatio >= 0 && diag.postCompactRetentionRatio <= 1
+    ? Math.round(diag.postCompactRetentionRatio * 1000) / 10 : undefined
+  const idle = row(diag.idleWakeupProtection)
+  const idleWakeup: IdleWakeupSummary = {
+    blocked: Math.max(0, Math.round(num(idle.idleWakeupBlockedCount))),
+    observed: Math.max(0, Math.round(num(idle.idleWakeupObservedCount))),
+    spinFallback: Math.max(0, Math.round(num(idle.idleWakeupSpinFallbackCount))),
+    savedTokens: Math.max(0, Math.round(num(idle.idleWakeupSavedTokens))),
+    savedUsd: Math.max(0, num(idle.idleWakeupSavedUsd)),
+    daemonPromoted: Math.max(0, Math.round(num(idle.daemonPromotedCount)))
+  }
+  const hasIdleWakeup = idleWakeup.blocked > 0 || idleWakeup.observed > 0 || idleWakeup.spinFallback > 0 ||
+    idleWakeup.savedTokens > 0 || idleWakeup.savedUsd > 0 || idleWakeup.daemonPromoted > 0
   return {
     installed, pluginPath: snapshotText(pluginPath, 1024), ...(error ? { error: snapshotText(error, 500) } : {}),
     scope, requestedConversationId, conversationId, version: snapshotText(stats.version) || snapshotText(version),
@@ -173,7 +202,10 @@ export function normalizeSnapshot({
     context: {
       tokens, windowTokens, ...(hasReservation ? { effectiveWindowTokens, reservedOutputTokens } : {}),
       percent: contextPercent(tokens, hasReservation ? effectiveWindowTokens : windowTokens),
-      model: snapshotText(diag.currentModel) || snapshotText(profile.id) || snapshotText(selected?.model)
+      model: snapshotText(diag.currentModel) || snapshotText(profile.id) || snapshotText(selected?.model),
+      ...(compactAdvice ? { compactAdvice } : {}),
+      ...(compactionCount > 0 ? { compactionCount } : {}),
+      ...(postCompactRetentionPct === undefined ? {} : { postCompactRetentionPct })
     },
     cache: {
       warmth: cacheWarmth, estimatedExpireTs: expiry,
@@ -193,7 +225,8 @@ export function normalizeSnapshot({
       percent: percent(stats.savingsPercent === undefined ? contextPercent(saved, num(stats.totalRawBytes)) : num(stats.savingsPercent)),
       cliFilterBytes: num(breakdown.cliFilterSavedBytes), readDedupBytes: num(breakdown.dedupSavedBytes),
       fastToolsBytes: num(breakdown.fastToolSavedBytes), interceptions: num(breakdown.interceptions),
-      sources: num(stats.sourcesCount), chunks: num(stats.chunksCount)
+      sources: num(stats.sourcesCount), chunks: num(stats.chunksCount),
+      ...(hasIdleWakeup ? { idleWakeup } : {})
     },
     composition: compositionRows,
     recentTurns: rows(diag.recentTurns, 15, true).map(t => {
@@ -262,6 +295,10 @@ export function normalizeVersionInfo(data: Row, fallbackCurrent = ''): UpstreamV
 
 export function normalizeUpdateResult(data: Row, fallbackPrevious = ''): UpstreamUpdateResult {
   const ok = data.status === 'updated' && data.ok !== false
+  const reason = text(data.reason, 64)
+  const currentVersion = text(data.currentVersion, 48) || text(fallbackPrevious, 48)
+  const latestRow = row(data.latestRelease)
+  const latestVersion = text(latestRow.latestVersion, 48)
   return {
     ok,
     status: ok ? 'updated' : 'error',
@@ -269,7 +306,12 @@ export function normalizeUpdateResult(data: Row, fallbackPrevious = ''): Upstrea
     version: text(data.version, 48),
     releaseTag: text(data.releaseTag, 48),
     releaseUrl: text(data.releaseUrl, 256),
-    ...(ok ? {} : { error: text(data.error, 300) || text(data.reason, 120) || 'Update failed' })
+    ...(ok ? {} : {
+      ...(reason ? { reason } : {}),
+      ...(data.alreadyCurrent === true ? { alreadyCurrent: true, currentVersion } : {}),
+      ...(latestVersion ? { latestRelease: normalizeVersionInfo({ status: 'update', ...latestRow }, currentVersion) } : {}),
+      error: text(data.error, 300) || reason || 'Update failed'
+    })
   }
 }
 
@@ -290,12 +332,34 @@ export function normalizeChunks(data: Row): SourceChunksResponse {
   }
 }
 
-export function normalizeHandoff(data: Row): HandoffResponse {
-  const supplied = typeof data.markdown === 'string' ? data.markdown : ''
-  const bytes = Buffer.from(supplied.slice(0, 15_501), 'utf8')
-  const capped = bytes.length > 15_500
-  const markdown = capped ? bytes.subarray(0, 15_500).toString('utf8').replace(/\uFFFD$/, '') + '\n…' : supplied
-  return { markdown, summary: text(data.summary, 240), truncated: capped || data.truncated === true, hasSafetyContext: data.hasSafetyContext === true }
+function boundedBlock(value: unknown, maxBytes = 15_500): { content: string; capped: boolean } {
+  const supplied = typeof value === 'string' ? value : ''
+  const bytes = Buffer.from(supplied.slice(0, maxBytes + 1), 'utf8')
+  const capped = bytes.length > maxBytes
+  const content = capped ? bytes.subarray(0, maxBytes).toString('utf8').replace(/\uFFFD$/, '') + '\n…' : supplied
+  return { content, capped }
+}
+
+export function normalizeHandoff(data: Row, mode?: HandoffMode): HandoffResponse {
+  const md = boundedBlock(data.markdown)
+  const rawPrompt = row(data.handoffPrompt)
+  const hasPromptObj = Object.keys(rawPrompt).length > 0
+  if (mode !== 'prompt' && !hasPromptObj) {
+    return {
+      markdown: md.content, summary: text(data.summary, 240),
+      truncated: md.capped || data.truncated === true, hasSafetyContext: data.hasSafetyContext === true
+    }
+  }
+  const zh = boundedBlock(rawPrompt.zh)
+  const en = boundedBlock(rawPrompt.en)
+  return {
+    markdown: md.content, summary: text(data.summary, 240),
+    truncated: md.capped || zh.capped || en.capped || data.truncated === true,
+    hasSafetyContext: data.hasSafetyContext === true,
+    ...(mode ? { mode } : {}),
+    ...(zh.content ? { promptZh: zh.content } : {}),
+    ...(en.content ? { promptEn: en.content } : {})
+  }
 }
 
 export function normalizeDoctor(data: Row, pluginPath: string, version: string): DoctorResponse {

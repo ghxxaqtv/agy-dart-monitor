@@ -106,7 +106,11 @@ export function computeCost(
   const outputUsd = outputTokens * outputPer1M / million
   const totalUsd = inputTotalUsd + outputUsd
   const thinkingUsd = thinkingTokens * outputPer1M / million
-  const thinkingCostSharePct = totalUsd > 0 && thinkingUsd > 0 ? Math.min(100, thinkingUsd / totalUsd * 100) : 0
+  const localThinkingShare = totalUsd > 0 && thinkingUsd > 0 ? Math.min(100, thinkingUsd / totalUsd * 100) : 0
+  const upstreamThinkingShare = nonnegative(diag.thinkingCostSharePct)
+  const thinkingCostSharePct = upstreamThinkingShare !== undefined && upstreamThinkingShare <= 100 &&
+    (upstreamThinkingShare > 0 || tokens(diag.thinkingTokensTotal) > 0 || thinkingTokens === 0)
+    ? upstreamThinkingShare : localThinkingShare
   const thinkingBurn = scope === 'conversation' && thinkingTokens >= 30_000 && thinkingCostSharePct >= 60 && isHighReasoningModel(model)
   const pluginSavedTokens = tokens(savedTokens)
   const freshInputTokens = uncachedInputTokens + cacheWriteTokens

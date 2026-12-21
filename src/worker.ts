@@ -1,6 +1,9 @@
 
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
-import { openBridge, pluginRoot, scopeOf, sidecarTarget, supportsCompactDb, supportsUpdateSource, workspaceConversation, workspaceCwdMatch, type Bridge, type BridgeFactory } from './agy-dart-bridge'
+import {
+  openBridge, pluginRoot, scopeOf, sidecarTarget, supportsCompactDb, supportsHandoffPrompt, supportsUpdateSource,
+  workspaceConversation, workspaceCwdMatch, type Bridge, type BridgeFactory
+} from './agy-dart-bridge'
 import { readQuota, storedQuota, unavailableQuota } from './antigravity-quota'
 import { readPerformance } from './antigravity-telemetry'
 import { currencyMode, formatMoney } from './cost'
@@ -13,6 +16,7 @@ const STATUS_ITEM = 'agy-dart-status'
 const REFRESH_COMMAND = 'agy-dart.refresh'
 const quotaStorageKey = 'antigravity.quota'
 const quotaTtlMs = 300_000
+const quotaUnavailableBackoffMs = 5 * 60 * 1000
 const fxStorageKey = 'fx.usdCny'
 const fxRetryMs = 15 * 60 * 1000
 const autoUpdateInitialMs = 20_000
@@ -122,6 +126,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   const cache = new Map<string, Cached>()
   const recentWorkspaceAgent = new Map<string, { conversationId: string; at: number }>()
   let cachedQuota: AntigravityQuota | undefined
+  let quotaUnavailableUntil = 0
+  let lastUnavailableQuota: AntigravityQuota | undefined
   let quotaHydration: Promise<void> | undefined
   let quotaFlight: Promise<AntigravityQuota> | undefined
   let currency: CurrencyMode = 'USD'
@@ -142,10 +148,21 @@ export default function activate(orca: OrcaWorkerApi): void {
     try { result = await quotaReader() }
     catch (error) { result = unavailableQuota(errorText(error)) }
     if (result.available) {
+      quotaUnavailableUntil = 0
+      lastUnavailableQuota = undefined
       cachedQuota = result
       if (!stopped) {
         try { await orca.storage.set(quotaStorageKey, result) }
         catch { /* Keep the in-memory result if persistence is unavailable. */ }
+      }
+      return result
+    }
+    if (result.unavailable === true) {
+      quotaUnavailableUntil = Date.now() + quotaUnavailableBackoffMs
+      lastUnavailableQuota = result
+      cachedQuota = undefined
+      if (!stopped) {
+        await orca.storage.delete(quotaStorageKey).catch(() => {})
       }
       return result
     }
@@ -479,7 +496,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     orca.panels.handle('monitor.quota', async input => {
       await (quotaHydration ??= loadStoredQuota())
       if (quotaFlight) return quotaFlight
-      if (input?.forceRefresh !== true && cachedQuota && Date.now() - cachedQuota.fetchedAt < quotaTtlMs) return cachedQuota
+      if (input?.forceRefresh !== true) {
+        if (lastUnavailableQuota && Date.now() < quotaUnavailableUntil) return lastUnavailableQuota
+        if (cachedQuota && Date.now() - cachedQuota.fetchedAt < quotaTtlMs) return cachedQuota
+      }
       quotaFlight = refreshQuota().finally(() => { quotaFlight = undefined })
       return quotaFlight
     }),
@@ -509,8 +529,25 @@ export default function activate(orca: OrcaWorkerApi): void {
       return normalizeChunks(await (await getBridge()).request('source-chunks', { sourceId: input.sourceId }))
     }, ctx.signal)),
     orca.panels.handle('monitor.handoff', (input, ctx) => enqueue(async () => {
-      const { body, source } = await targeted(input)
-      return normalizeHandoff(await source.request('handoff', { ...body, includeSafety: input.includeSafety === true, maxBytes: 15_000 }))
+      if (input.mode !== undefined && input.mode !== 'full' && input.mode !== 'prompt') {
+        throw new Error('Invalid handoff mode')
+      }
+      const { target, body, source } = await targeted(input)
+      if (input.mode === 'prompt') {
+        if (target.scope !== 'conversation') {
+          throw new Error('Handoff Prompt requires an active conversation.')
+        }
+        if (!supportsHandoffPrompt(source.version) ||
+            (source.routeVersion !== undefined && !supportsHandoffPrompt(source.routeVersion))) {
+          throw new Error('Handoff Prompt requires agy-dart 1.21.1 or newer.')
+        }
+        return normalizeHandoff(await source.request('handoff', {
+          ...body, mode: 'agent', includeHandoffPrompt: true, includeSafety: input.includeSafety === true, maxBytes: 15_000
+        }), 'prompt')
+      }
+      return normalizeHandoff(await source.request('handoff', {
+        ...body, includeSafety: input.includeSafety === true, maxBytes: 15_000
+      }))
     }, ctx.signal)),
     orca.panels.handle('monitor.setHandoffGreeting', (input, ctx) => enqueue(async () => {
       const { mode, custom } = input

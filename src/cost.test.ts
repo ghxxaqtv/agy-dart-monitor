@@ -204,3 +204,22 @@ test('validates stored rates and tries primary then backup with isolated fetch s
     else process.env[envKey] = previous
   }
 })
+
+test('adopts valid upstream cross-model thinkingCostSharePct and validates fallbacks', () => {
+  const base = {
+    currentModel: 'claude-opus-5.5',
+    estimatedInputCostUsd: 2,
+    thinkingTokensTotal: 30_000,
+    outputTokensTotal: 40_000
+  }
+  const crossModel = computeCost({ ...base, thinkingCostSharePct: 65.4 }, 'conversation', emptyPerformance)
+  assert.equal(crossModel.thinkingCostSharePct, 65.4)
+  assert.equal(crossModel.thinkingBurn, true)
+
+  const localFallback = computeCost({ ...base, thinkingCostSharePct: 105 }, 'conversation', emptyPerformance)
+  near(localFallback.thinkingCostSharePct, .6 / 2.8 * 100)
+  assert.equal(localFallback.thinkingBurn, false)
+
+  const perfOnly = computeCost({ thinkingCostSharePct: 0 }, 'conversation', { totalOutputTokens: 100, totalThinkingTokens: 50 })
+  assert.equal(perfOnly.thinkingCostSharePct, 50)
+})

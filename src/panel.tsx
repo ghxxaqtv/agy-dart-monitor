@@ -139,7 +139,7 @@ async function refreshQuota(forceRefresh: boolean, signal?: AbortSignal): Promis
   try {
     const next = await plugin.request('monitor.quota', { forceRefresh }, { signal, timeoutMs: 35_000 })
     if (signal?.aborted) return
-    if (next.available || !read(quota)?.available) set(quota, next)
+    if (next.available || next.unavailable || !read(quota)?.available) set(quota, next)
     set(quotaError, next.error ?? '')
   } catch (cause) {
     if (!signal?.aborted) set(quotaError, cause instanceof Error ? cause.message : String(cause))
@@ -239,23 +239,49 @@ async function updateUpstream(targetVersion: string) {
   set(updatingUpstream, true)
   set(error, '')
   set(notice, '')
+  let recheckAfter = false
   try {
     const res = await plugin.request('monitor.updateUpstream', { version: targetVersion, ...updateOptions() }, { timeoutMs: 60_000 })
-    if (!res.ok) throw new Error(res.error || l('Upstream update failed.', '上游插件更新失败。'))
-    const installedVer = res.version || targetVersion
-    set(updatedVersion, installedVer)
-    set(versionInfo, {
-      status: 'current', currentVersion: installedVer, latestVersion: installedVer,
-      releaseTag: res.releaseTag || 'v' + installedVer, releaseUrl: res.releaseUrl,
-      publishedAt: '', hasVerifiedAsset: false, reason: '', error: ''
-    })
-    set(doctor, null)
-    await refresh(true)
+    if (!res.ok) {
+      if (res.reason === 'releaseChanged') {
+        if (res.latestRelease?.latestVersion) {
+          set(versionInfo, res.latestRelease)
+          set(notice, l(
+            'Newer release v' + res.latestRelease.latestVersion + ' is available. Click Update to install it.',
+            '检测到更新的版本 v' + res.latestRelease.latestVersion + '，请再次点击更新以确认安装。'
+          ))
+        } else if (res.alreadyCurrent === true) {
+          const cur = (res.currentVersion || read(state)?.version || '').replace(/^v/, '')
+          set(versionInfo, {
+            status: 'current', currentVersion: cur, latestVersion: cur,
+            releaseTag: cur ? 'v' + cur : '', releaseUrl: '', publishedAt: '',
+            hasVerifiedAsset: false, reason: '', error: ''
+          })
+          set(notice, l('agy-dart is already up to date.', 'agy-dart 已是最新版本。'))
+        } else {
+          set(versionInfo, null)
+          recheckAfter = true
+        }
+      } else {
+        throw new Error(res.error || l('Upstream update failed.', '上游插件更新失败。'))
+      }
+    } else {
+      const installedVer = res.version || targetVersion
+      set(updatedVersion, installedVer)
+      set(versionInfo, {
+        status: 'current', currentVersion: installedVer, latestVersion: installedVer,
+        releaseTag: res.releaseTag || 'v' + installedVer, releaseUrl: res.releaseUrl,
+        publishedAt: '', hasVerifiedAsset: false, reason: '', error: ''
+      })
+      set(doctor, null)
+      await refresh(true)
+    }
   } catch (err) {
     set(error, errorMessage(err))
   } finally {
     set(updatingUpstream, false)
   }
+  if (recheckAfter) await checkVersion('manual', true)
 }
 
 function selectTarget(nextScope: Scope, id = '') {
@@ -287,6 +313,14 @@ function generateHandoff(includeSafety = false) {
   })
 }
 
+function generateHandoffPrompt(includeSafety = false) {
+  set(tab, 'sessions')
+  return run('handoff', async () => {
+    set(handoff, null)
+    set(handoff, await plugin.request('monitor.handoff', { ...operationTarget(), includeSafety, mode: 'prompt' }))
+  })
+}
+
 function setHandoffGreeting(mode: HandoffGreetingMode, custom?: string) {
   return run('greeting', async () => {
     const greeting = await plugin.request('monitor.setHandoffGreeting', { mode, ...(custom === undefined ? {} : { custom }) })
@@ -296,12 +330,16 @@ function setHandoffGreeting(mode: HandoffGreetingMode, custom?: string) {
   })
 }
 
-function saveHandoff() {
-  const brief = read(handoff)
-  if (!brief) return
+function saveHandoff(content?: string, suggestedName = 'agy-dart-handoff.md') {
+  const data = content ?? read(handoff)?.markdown
+  if (!data) return
   return run('save', async () => {
-    const result = await files.saveAs({ suggestedName: 'agy-dart-handoff.md', data: brief.markdown, mimeType: 'text/markdown' })
-    if (result.status === 'saved') set(notice, l('Handoff saved.', '交接简报已保存。'))
+    const result = await files.saveAs({ suggestedName, data, mimeType: 'text/markdown' })
+    if (result.status === 'saved') {
+      set(notice, suggestedName.includes('prompt')
+        ? l('Handoff prompt saved.', '交接指令已保存。')
+        : l('Handoff saved.', '交接简报已保存。'))
+    }
   })
 }
 
@@ -360,6 +398,7 @@ function versionErrorText(info: UpstreamVersionInfo): string {
   if (info.reason === 'rateLimit') return l('GitHub API rate limit reached; try again later.', 'GitHub API 触发限流，请稍后再试。')
   if (info.reason === 'timeout') return l('Update check timed out.', '检查更新超时。')
   if (info.reason === 'network') return l('Network error while checking updates.', '检查更新时网络异常。')
+  if (info.reason === 'releaseChanged') return l('A newer release was published. Checking the latest version…', '上游刚发布了更新版本，请重新确认目标版本。')
   return info.error || info.reason || l('Unable to check for updates.', '无法检查更新。')
 }
 
@@ -393,7 +432,7 @@ function UpdateBanners({ data }: { data: MonitorSnapshot }) {
           <Stack gap="xs">
             <Text>{'v' + (info.currentVersion || data.version).replace(/^v/, '') + ' → v' + info.latestVersion.replace(/^v/, '')}</Text>
             <Row wrap gap="xs">
-              <Button size="sm" disabled={busyNow} onPress={() => void updateUpstream(info.latestVersion)}>
+              <Button size="sm" disabled={busyNow} onPress={() => updateUpstream(info.latestVersion)}>
                 {updating ? l('Updating…', '更新中…') : l('Update to v' + info.latestVersion, '更新至 v' + info.latestVersion)}
               </Button>
             </Row>
@@ -561,6 +600,8 @@ function EstimatedCost({ cost }: { cost: CostSummary }) {
 
 function Overview({ data }: { data: MonitorSnapshot }) {
   const { context, cache, performance, savings } = data
+  const mode = read(currency)
+  const usdToCny = read(exchangeRate)?.usdToCny ?? DEFAULT_USD_TO_CNY
   const unreported = count(cache.unreportedTurns ?? 0)
   const hitRate = cache.hitRatePct === null ? '—' : pct(cache.hitRatePct)
   const hitNote = !cache.unreportedTurns ? '' : cache.hitRatePct === null
@@ -573,6 +614,46 @@ function Overview({ data }: { data: MonitorSnapshot }) {
     fileReads: l('File reads', '文件读取'), toolResults: l('Tool output', '工具输出'),
     media: l('Media', '媒体'), subagents: l('Subagent traffic', '子代理流量')
   }
+  const adviceCallout = context.compactAdvice === 'handoff_fresh_window'
+    ? {
+        tone: 'danger' as const,
+        title: l('Fresh Window Recommended', '建议开启新窗口交接'),
+        body: l(
+          'This conversation has gone through repeated compactions or high retention. Hand off to a fresh window instead of compacting again.',
+          '当前会话已多次压缩或压缩留存率过高，建议生成交接单并在新窗口继续，避免继续在同一窗口反复压缩。'
+        ),
+        handoff: true
+      }
+    : context.compactAdvice === 'critical_compact'
+      ? {
+          tone: 'danger' as const,
+          title: l('Critical Context Watermark', '上下文容量告急'),
+          body: l(
+            'Context usage has reached the critical threshold. Run /compact or hand off to a fresh window soon.',
+            '上下文占用已达到临界阈值，请尽快执行 /compact 或换窗交接。'
+          ),
+          handoff: false
+        }
+      : context.compactAdvice === 'high_reasoning_purify'
+        ? {
+            tone: 'warning' as const,
+            title: l('High-Reasoning Context Cleanup', '高推理上下文净化建议'),
+            body: l(
+              'Reasoning history occupies a large share of context cost. Consider compacting or handing off after the current step.',
+              '推理过程占用较多上下文与费用，当前步骤完成后可考虑执行 /compact 或换窗交接以净化上下文。'
+            ),
+            handoff: true
+          }
+        : null
+  const idle = savings.idleWakeup
+  const idleParts = idle ? [
+    ...(idle.blocked > 0 ? [count(idle.blocked) + l(' blocked', ' 次拦截')] : []),
+    ...(idle.savedTokens > 0 ? [count(idle.savedTokens) + l(' tokens', ' 词元')] : []),
+    ...(idle.savedUsd > 0 ? ['~' + formatMoney(idle.savedUsd, mode, usdToCny)] : []),
+    ...(idle.daemonPromoted > 0 ? [count(idle.daemonPromoted) + l(' daemon', ' 次升驻留')] : []),
+    ...(idle.blocked === 0 && idle.observed > 0 ? [count(idle.observed) + l(' observed', ' 次观察')] : []),
+    ...(idle.spinFallback > 0 ? [count(idle.spinFallback) + l(' cooldown', ' 次冷却放行')] : [])
+  ] : []
   const perfByStep = new Map(performance.recentTurns.map(turn => [turn.stepIndex, turn]))
   const turnRows = data.recentTurns.length > 0
     ? data.recentTurns.map((turn, index) => {
@@ -625,6 +706,20 @@ function Overview({ data }: { data: MonitorSnapshot }) {
             { label: l('Model', '模型'), value: context.model || '—' },
             { label: l('Cache hit rate', '缓存命中率'), value: hitRate + hitNote },
             { label: l('Tail reprocess tokens', '尾部重处理词元'), value: count(cache.tailReprocessTokens) },
+            ...(context.compactionCount ? [{
+              label: l('Compactions', '压缩次数'),
+              value: count(context.compactionCount) + (context.postCompactRetentionPct !== undefined
+                ? l(' · retained ', ' · 留存 ') + pct(context.postCompactRetentionPct) : '')
+            }] : []),
+            ...(context.compactAdvice === 'opportunistic_cold_compact' ? [{
+              label: l('Compaction advice', '压缩建议'),
+              value: l('Cold cache · good time to /compact', '缓存已冷 · 适合执行 /compact'),
+              tone: 'warning' as const
+            }] : context.compactAdvice === 'delay_hot_cache' ? [{
+              label: l('Compaction advice', '压缩建议'),
+              value: l('Hot cache · delay /compact', '热缓存命中高 · 建议暂缓 /compact'),
+              tone: 'success' as const
+            }] : []),
             ...(cache.shortGapColdCount > 0 || cache.shortGapChurn || cache.shortCliffSkipped ? [{
               label: l('Short-gap cold cliff', '短间隔冷崖'),
               value: count(cache.shortGapColdCount) + (cache.shortCliffSkipped
@@ -633,6 +728,20 @@ function Overview({ data }: { data: MonitorSnapshot }) {
               tone: (cache.shortCliffSkipped || cache.shortGapChurn ? 'warning' : 'neutral') as 'warning' | 'neutral'
             }] : [])
           ]} />
+          {adviceCallout && (
+            <Callout tone={adviceCallout.tone} title={adviceCallout.title} icon={adviceCallout.tone === 'danger' ? 'warning' : 'lightbulb'}>
+              <Stack gap="xs">
+                <Text size="xs">{adviceCallout.body}</Text>
+                {adviceCallout.handoff && (
+                  <Row wrap gap="xs">
+                    <Button size="sm" variant="outline" onPress={() => set(tab, 'sessions')}>
+                      {l('Open Handoff', '前往交接')}
+                    </Button>
+                  </Row>
+                )}
+              </Stack>
+            </Callout>
+          )}
         </Stack>
       </Card>
       <EstimatedCost cost={data.cost} />
@@ -655,7 +764,12 @@ function Overview({ data }: { data: MonitorSnapshot }) {
           { label: l('Read dedup', '读取去重'), value: bytes(savings.readDedupBytes) },
           { label: l('Fast tools', '快速工具'), value: bytes(savings.fastToolsBytes) },
           { label: l('Interceptions', '拦截次数'), value: count(savings.interceptions) },
-          { label: l('Indexed sources / chunks', '索引源 / 分片'), value: count(savings.sources) + ' / ' + count(savings.chunks) }
+          { label: l('Indexed sources / chunks', '索引源 / 分片'), value: count(savings.sources) + ' / ' + count(savings.chunks) },
+          ...(idle && idleParts.length > 0 ? [{
+            label: l('Idle wake-up guard', '空闲唤醒守卫'),
+            value: idleParts.join(' · '),
+            tone: (idle.blocked > 0 ? 'success' : 'neutral') as Tone
+          }] : [])
         ]} />
       </Card>
       <Collapsible title={l('Context Composition', '上下文组成')}>
@@ -685,6 +799,11 @@ function Sessions({ data }: { data: MonitorSnapshot }) {
   const custom = read(customGreeting) ?? greeting?.custom ?? ''
   const brief = read(handoff)
   const disabled = Boolean(read(busy))
+  const promptMode = brief?.mode === 'prompt'
+  const promptText = promptMode
+    ? (language() === 'zh-CN' ? (brief.promptZh || brief.promptEn || '') : (brief.promptEn || brief.promptZh || ''))
+    : ''
+  const canPrompt = data.scope === 'conversation' && Boolean(data.conversationId)
   return (
     <Stack gap="sm">
       <Card title={l('Tracked Sessions', '跟踪中的会话')}>
@@ -716,12 +835,39 @@ function Sessions({ data }: { data: MonitorSnapshot }) {
           </Row>}
           <Row wrap gap="xs">
             <Button disabled={disabled} onPress={() => generateHandoff()}>{l('Generate Handoff Brief', '生成交接简报')}</Button>
-            {brief?.markdown && <Button disabled={disabled} icon="download" variant="outline" onPress={saveHandoff}>{l('Save Handoff (.md)', '保存交接简报 (.md)')}</Button>}
+            <Button variant="outline" disabled={disabled || !canPrompt} onPress={() => generateHandoffPrompt()}>
+              {l('Generate Handoff Prompt', '生成交接指令')}
+            </Button>
+            {promptMode && promptText && (
+              <Button disabled={disabled} icon="download" variant="outline"
+                onPress={() => saveHandoff(promptText, 'agy-dart-handoff-prompt.md')}>
+                {l('Save Prompt (.md)', '保存交接指令 (.md)')}
+              </Button>
+            )}
+            {(!promptMode || !promptText) && brief?.markdown && (
+              <Button disabled={disabled} icon="download" variant="outline" onPress={() => saveHandoff()}>
+                {l('Save Handoff (.md)', '保存交接简报 (.md)')}
+              </Button>
+            )}
           </Row>
           {brief && (
             <>
               {brief.truncated && <Text muted size="xs">{l('The brief was shortened to fit.', '简报已按长度上限截短。')}</Text>}
-              <CodeView code={brief.markdown} language="markdown" label={l('Handoff Brief', '交接简报')} maxHeight="md" wrap />
+              {promptMode && promptText ? (
+                <CodeView code={promptText} language="markdown" label={l('Handoff Prompt', '交接指令')} maxHeight="md" wrap />
+              ) : (
+                <>
+                  {promptMode && (
+                    <Text muted size="xs">{l(
+                      'No confirmed session anchors yet for a prompt. Showing the brief instead.',
+                      '当前会话尚无已确认锚点，暂无法生成精简交接指令，已回退展示交接简报。'
+                    )}</Text>
+                  )}
+                  {brief.markdown && (
+                    <CodeView code={brief.markdown} language="markdown" label={l('Handoff Brief', '交接简报')} maxHeight="md" wrap />
+                  )}
+                </>
+              )}
             </>
           )}
         </Stack>
@@ -836,6 +982,7 @@ function Controls({ data }: { data: MonitorSnapshot }) {
               if (!isUpdateSource(value)) return
               await settings.set('updateSource', value)
               set(updateSource, value)
+              if (read(versionInfo)?.status === 'update') await checkVersion('manual', true)
             })} />
           <Switch label={l('Auto-update agy-dart', '自动更新 agy-dart')} checked={data.autoUpdate.enabled}
             disabled={disabled || read(updatingUpstream)} onChange={toggleAutoUpdate} />
@@ -862,12 +1009,12 @@ function Controls({ data }: { data: MonitorSnapshot }) {
           ]} />
           <Row wrap gap="xs">
             <Button size="sm" variant="outline" icon="refresh" disabled={disabled || read(versionBusy) || read(updatingUpstream)}
-              onPress={() => void checkVersion('manual', true)}>
+              onPress={() => checkVersion('manual', true)}>
               {read(versionBusy) ? l('Checking…', '检查中…') : l('Check for Updates', '检查更新')}
             </Button>
             {read(versionInfo)?.status === 'update' && read(versionInfo)?.latestVersion && (
               <Button size="sm" disabled={disabled || read(versionBusy) || read(updatingUpstream)}
-                onPress={() => void updateUpstream(read(versionInfo)!.latestVersion)}>
+                onPress={() => updateUpstream(read(versionInfo)!.latestVersion)}>
                 {read(updatingUpstream) ? l('Updating…', '更新中…') : l('Update to v' + read(versionInfo)!.latestVersion, '更新至 v' + read(versionInfo)!.latestVersion)}
               </Button>
             )}
