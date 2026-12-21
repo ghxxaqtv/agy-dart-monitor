@@ -7,7 +7,7 @@ import { computeCost } from './cost'
 import { fallbackExchangeRate } from './exchange-rate'
 import { emptyCost, emptyPerformance } from './normalize'
 import * as panel from './panel'
-import type { AntigravityQuota, CurrencyMode, MonitorSnapshot, PerformanceTurn } from './protocol'
+import type { AntigravityQuota, CurrencyMode, HandoffResponse, MonitorSnapshot, PerformanceTurn } from './protocol'
 
 const performanceTurn: PerformanceTurn = {
   stepIndex: 37, at: Date.now(), ttftMs: 6900, genMs: 10_000, totalMs: 16_900, outputTokens: 1508,
@@ -147,7 +147,7 @@ test('shows overview, changes tabs, switches conversations and requests scoped c
     await view.select(tabs, 'controls')
     assert.equal(view.valueOf(tabs), 'controls')
     assert.match(JSON.stringify(view.tree()), /SQLite version.*3.50/)
-    assert.doesNotMatch(JSON.stringify(view.tree()), /Event-loop lag/)
+    assert.ok(!JSON.stringify(view.tree()).includes('Event-loop lag'))
     assert.match(JSON.stringify(view.tree()), /Reclaimable space.*1 KiB \(25%\)/)
     await view.press({ text: 'Compact DB' })
     assert.deepEqual(calls.at(-1), ['cleanup', { scope: 'global', action: 'compact' }])
@@ -627,7 +627,7 @@ test('shows auto-followed title, offers auto-follow reset when pinned, and unpin
 
 test('renders compaction advice, idle wake-up guard savings, handoff prompts, and unavailable quota clearing', async () => {
   const handoffCalls: unknown[] = []
-  let handoffResponse: Record<string, unknown> = {
+  let handoffResponse: HandoffResponse = {
     markdown: '# Brief', summary: '', truncated: false, hasSafetyContext: false,
     mode: 'prompt', promptZh: '中文交接指令', promptEn: 'English handoff prompt'
   }
@@ -769,4 +769,86 @@ test('recovers in-place from releaseChanged updates and rechecks on update sourc
   } finally {
     await dispose(view)
   }
+})
+
+test('shows scoped failures, a net increase, precise pooled quota and localized verification errors', async () => {
+  const latest = { command: 'npm test', outcome: 'fail', firstError: 'Missing fixture', exitCode: 1, stale: false }
+  const data = { ...snapshot, checks: { latest, failures: [latest], total: 1 },
+    savings: { ...snapshot.savings, tokens: 0, bytes: 0, ledger: {
+      raw: 128, returned: 256, net: -128, indexed: 1024, retrieved: 200, dedups: 4, legacy: 7, incomplete: 1, bypasses: 2, retries: 9
+    } } }
+  const view = await mount(panel, { host: mockHost({
+    settings: { locale: 'en' },
+    requests: {
+      'monitor.snapshot': data, 'monitor.exchangeRate': fallbackFx,
+      'monitor.checkVersion': { ...idleVersion, status: 'error', reason: 'noVerifiedAsset' },
+      'monitor.quota': input => input.forceRefresh
+        ? { ...noQuota, unavailable: true, authRequired: true, manualOnly: true }
+        : { ...quota, items: [{ ...quota.items[0]!, models: 'Neon, Carbon', remainingPct: 85.5 }] },
+      'monitor.doctor': { status: 'ok', healthy: true, sqliteVersion: '', dbSizeBytes: 0, walSizeBytes: 0,
+        reclaimableBytes: 0, reclaimablePct: 0, lastVacuumAt: '', schemaVersion: '', trackedFileReads: 0,
+        totalEvents: 0, dbPath: '', pluginPath: '', version: '' }
+    }
+  }) })
+  try {
+    await view.toggle({ label: 'Session checks' })
+    assert.ok(view.find({ text: 'Missing fixture' }))
+    assert.match(JSON.stringify(view.tree()), /Net increase.*128 B.*Deduplicated reads.*4/)
+    await view.toggle({ label: 'Estimated Cost' })
+    assert.ok(!JSON.stringify(view.tree()).includes('Saved by plugin'))
+    assert.ok(view.find({ text: '85.5% left' }))
+    assert.ok(view.find({ text: 'Neon, Carbon' }))
+    await view.press({ type: 'Button', text: 'Refresh' })
+    assert.match(JSON.stringify(view.tree()), /Run agy login/)
+    await view.select(tabs, 'controls')
+    assert.match(JSON.stringify(view.tree()), /No verified update package/)
+  } finally { await dispose(view) }
+})
+
+test('edits scoped exemptions and remote settings, sends an explicit test and opens a rule audit', async () => {
+  const calls: unknown[] = []
+  const data = { ...snapshot, remoteSupported: true, exemptions: { categories: [{ id: 'code', name: 'Source Code', enabled: false }], custom: ['.bin'] } }
+  const view = await mount(panel, { host: mockHost({
+    settings: { locale: 'en' },
+    requests: {
+      'monitor.snapshot': data, 'monitor.quota': noQuota, 'monitor.checkVersion': idleVersion, 'monitor.exchangeRate': fallbackFx,
+      'monitor.doctor': { status: 'ok', healthy: true, sqliteVersion: '', dbSizeBytes: 0, walSizeBytes: 0,
+        reclaimableBytes: 0, reclaimablePct: 0, lastVacuumAt: '', schemaVersion: '', trackedFileReads: 0,
+        totalEvents: 0, dbPath: '', pluginPath: '', version: '',
+        filters: { exists: true, path: 'filters.json', error: '', loaded: 3, rejected: 1 } },
+      'monitor.exemptions': input => { calls.push(input); return data },
+      'monitor.remoteNotify': input => {
+        calls.push(input)
+        return { enabled: false, configured: true, envLocked: false, channel: input.action === 'get' ? 'webhook' : 'telegram',
+          events: ['stall'], hasUrl: false, hasToken: true, hasTarget: true }
+      },
+      'monitor.audit': { mode: 'basic', files: 2, report: 'AGENTS.md · 100 B · ×1', repeated: 1, skipped: 0 }
+    }
+  }) })
+  try {
+    await view.select(tabs, 'controls')
+    await view.toggle({ label: 'Read cutoff exemptions' })
+    await view.toggle({ label: 'Source Code' })
+    assert.deepEqual(calls.at(-1), { action: 'toggleCategory', scope: 'conversation', conversationId: 'live-123',
+      category: 'code', enabled: true })
+    await view.type({ label: 'Custom extension' }, '.log')
+    await view.press({ text: 'Add extension' })
+    assert.deepEqual(calls.at(-1), { action: 'add', scope: 'conversation', conversationId: 'live-123', ext: '.log' })
+    await view.toggle({ label: 'Remote notifications' })
+    await setImmediate()
+    assert.deepEqual(calls.at(-1), { action: 'get' })
+    await view.select({ label: 'Channel' }, 'telegram')
+    await view.type({ label: 'Bot token' }, 'test-key')
+    await view.type({ label: 'Chat ID' }, '1234')
+    await view.press({ text: 'Save alerts' })
+    assert.deepEqual(calls.at(-1), { action: 'save', channel: 'telegram', url: '', token: 'test-key',
+      target: '1234', enabled: false, events: ['stall'] })
+    assert.ok(!JSON.stringify(view.tree()).includes('test-key'))
+    await view.press({ text: 'Send test' })
+    assert.deepEqual(calls.at(-1), { action: 'test' })
+    await view.toggle({ label: 'Rules and skills' })
+    assert.match(JSON.stringify(view.tree()), /3 loaded · 1 rejected/)
+    await view.press({ text: 'Audit workspace rules' })
+    assert.match(JSON.stringify(view.tree()), /2 files · 1 repeated line/)
+  } finally { await dispose(view) }
 })

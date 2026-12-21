@@ -16,14 +16,19 @@ Bring `Antigravity-agy-dart`'s live monitoring into **Orca's right sidebar** and
 
 - **Bottom Status Bar / 底部状态栏**：Real-time context %, KV-cache warmth & TTL (`CTX 47% · Warm 7m`), pause/stall/burn alerts, and multi-line hover summary. Click to refresh immediately.
 - **Overview / 概览**：Context window progress bar (honoring effective input window when output tokens are reserved on `v1.13.0+`), model profile, KV-cache temperature & countdown, hit rate (with unreported cache-read turn handling on `v1.14.0+`), tail reprocess tokens, compaction count & advice (`v1.20.0+`), short-gap cold-cliff guard status (`v1.10.3+`), token/noise savings & idle wake-up guard breakdown (`v1.18.0+`), context composition, and recent cache turns table.
-- **Estimated Cost / 费用估算** — Expand the Overview section to see API-equivalent estimates for input, cache reads and writes, output (including thinking and upstream cross-model thinking share on `v1.20.0+`), cache savings and waste, and `agy-dart` plugin savings (1× uncached input to multi-turn cache replay range plus estimated cost without the plugin) for Conversation, App, and Global scopes, with a one-click `USD ($)` / `CNY (¥)` switch. The status bar tooltip shows the estimated total and any savings. 展开概览中的「费用估算」可查看各范围的费用明细、插件节省估算区间与未装插件约花费参考，支持一键切换美元或人民币显示，状态栏提示显示总估算费用及节省金额。
+- **Session checks / 会话检查** — Expand the latest result and up to five unresolved failures for the selected conversation. 仅在已绑定的会话显示命令、退出码和首行错误，应用与全局视图不展示这些内容。
+- **Measured tool output / 工具输出实测** — On `v1.22.9+`, compare measured raw and returned bytes, including net growth, indexed and retrieved volume, deduplicated reads, interceptions, bypasses, retries and incomplete records. 新版按每 4 字节约合 1 个词元展示本地输出净减量。索引体积单列，输出净增时显示增加量，字节差额不参与费用估算。
+- **Estimated Cost / 费用估算** — View API-equivalent estimates for input, cache reads and writes, output, thinking, cache savings and waste. Older upstream versions also provide a legacy plugin savings estimate. 支持美元和人民币切换。新版上游仍显示缓存节省与总费用估算，仅旧版展示插件省费区间。
   Thinking cost shows how much of the total went to reasoning. A conversation on a high-reasoning model shows a notice when thinking reaches 30,000 tokens and 60% of the total cost. 推理费用计入输出费用。高推理模型的会话达到 30,000 个推理词元且推理费用占比达到 60% 时，折叠栏也会显示提示。
 - **Session Performance / 会话性能** — Reads local Antigravity conversation SQLite databases (including `ANTIGRAVITY_GEMINI_DIR` on Antigravity `2.36.0+`) to show time to first token (TTFT), generation and end-to-end `tok/s`, turn duration, output and thinking token totals, and merges per-turn TTFT/speed/duration into Recent Cache Turns. 从本地会话 SQLite 读取首字延迟、英文单位词元速率与轮次耗时，并合并展示在「近期缓存轮次」中。
-- **Antigravity Quota / Antigravity 额度用量** — Shows five-hour and weekly balances and reset times. Opening the panel or pressing Refresh can run `agy -p /usage` silently in a separate process (disabling CLI background auto-update flashes and classifying ineligible accounts). The last successful result is cached for five minutes and remains visible if a transient refresh fails. 面板打开或手动刷新时按需静默查询额度，成功结果缓存五分钟。
+- **Antigravity Quota / Antigravity 额度用量** — Shows model pools, five-hour and weekly balances to one decimal place, and reset times. Automatic queries require `agy 1.5.28+` and a successful `agy login --status`. The worker uses `agy usage --json` from `1.5.22`, with manual print-mode fallback on `1.1.11–1.5.21`. 成功结果缓存五分钟。旧版 CLI 仅支持手动刷新，低于 `1.1.11` 需升级。登录失效时清除额度缓存并暂停自动查询。运行 `agy login` 后点击额度卡片的「刷新」恢复。
 - **Sessions & Rescue / 会话与抢救**：Tracked sessions list (highlighting same-workspace sessions with one-click Auto-follow reset), stall watchdog alerts (ack/clear), background safety-monitor burn alerts, configurable **Handoff Greeting** (`v1.13.2+`), one-click Markdown **Handoff Brief** generation + Save As (`.md`), and compact **Handoff Prompt** generation (`v1.21.1+`).
 - **FTS5 Search / 全文检索**：Query `agy-dart`'s local SQLite FTS5 index and inspect indexed source chunks directly inside Orca. Cross-window memory entries appear under Indexed Sources with the **Memory Bank / 记忆库** label.
-- **Controls & Doctor / 控制与诊断**：Live toggles for Protection Active/Paused, CLI Output Filter, Read Dedup, Read Cutoff presets (`host-45k` / `fast-32k` / `balanced-16k` / `strict-8k`), lossless **Compact DB** (`v1.10.0+`), two-step confirmed Maintenance/Purge, **agy-dart Updates** (auto-update toggle synced with upstream, Auto / Official / CN Mirror source selector on `v1.14.0+` with automatic recheck and `releaseChanged` in-place refresh on `v1.20.4+`, manual update check, and SHA256-verified one-click update), and Doctor health, reclaimable storage, and event-loop lag (`v1.13.0+`) report.
-- **Bilingual UI / 中英双语**：Automatically follows Orca's UI locale (`zh-CN` / `en`), overridable in plugin settings.
+- **Controls & Doctor / 控制与诊断**：Live toggles for Protection Active/Paused, CLI Output Filter, Read Dedup, Read Cutoff presets (`host-45k` / `fast-32k` / `balanced-16k` / `strict-8k`), lossless **Compact DB** (`v1.10.0+`), two-step confirmed Maintenance/Purge, **agy-dart Updates** (auto-update toggle synced with upstream, Auto / Official / CN Mirror source selector on `v1.14.0+` with automatic recheck and `releaseChanged` in-place refresh on `v1.20.4+`, manual update check, and one-click updates with upstream verification and localized missing-package errors), and Doctor health, reclaimable storage, and event-loop lag (`v1.13.0+`) report.
+- **Read cutoff exemptions / 文件截断豁免** — Toggle file categories or add and remove custom extensions for a conversation, the app session or globally. 在「控制与诊断」按当前范围设置分类与后缀豁免，重置需二次确认。
+- **Remote notifications / 远程告警** — Configure Webhook, Feishu, DingTalk, Telegram, Bark or ntfy and choose which alerts to receive. Credentials are saved by the upstream plugin. An explicit test sends the project name through the saved channel, even when alerts are disabled. 全局告警设置由上游保存，已有凭据留空保留，切换渠道并保存会清除旧凭据。环境变量接管时只读。日常通知由上游负责，监控插件仅在点击「发送测试」时发送。
+- **Rules and skills / 规则与技能** — Inspect global `~/.agy-dart/filters.json` status and run a read-only, workspace-only `harness-audit` without model calls. 安装包未附带体检脚本时，基础扫描会统计本地规则与技能文件体积和至少 32 个字符的重复行，不显示原文。最多检查 96 个文件，跳过超过 128 KiB 的文件。
+- **Bilingual UI / 中英双语** — Automatically follows Orca's UI locale (`zh-CN` / `en`), overridable in plugin settings.
 
 ---
 
@@ -41,7 +46,7 @@ orca plugin install ghxxaqtv/agy-dart-monitor
 ## Prerequisites & Compatibility / 前置要求与兼容性
 
 - **Orca**: `>= 1.4.248` (desktop app, built-in Node with `node:sqlite`)
-- **Upstream Plugin**: [`zou172866/Antigravity-agy-dart`](https://github.com/zou172866/Antigravity-agy-dart) **v1.9.4 – v1.21.x**, installed globally at `~/.gemini/config/plugins/agy-dart`. To use a custom path, set `agyDartPluginPath` in Orca Settings.
+- **Upstream Plugin**: [`zou172866/Antigravity-agy-dart`](https://github.com/zou172866/Antigravity-agy-dart) **v1.9.4 – v1.22.10**, installed globally at `~/.gemini/config/plugins/agy-dart`. To use a custom path, set `agyDartPluginPath` in Orca Settings.
 
 > When you upgrade `Antigravity-agy-dart` locally, restart this plugin worker (`orca plugin restart <plugin-key>`) or restart Orca so the updated ESM module is loaded.
 
@@ -55,7 +60,7 @@ This plugin uses Orca's `trusted-worker` profile so its local Node worker can im
 | :--- | :--- |
 | `workspace:read` | Detect focused workspace path and refresh on workspace switches |
 | `agent:read` | Bind to the active Antigravity conversation and refresh on status changes |
-| `storage:own` | Cache the last successful Antigravity quota and USD-to-CNY rate |
+| `storage:own` | Cache the last successful Antigravity quota or manual refresh state and the USD-to-CNY rate |
 | `settings:own` | Read `agyDartPluginPath`, `pollIntervalSec` (2–60s), `locale`, `currency`, and `updateSource` |
 
 The monitor reads session telemetry from local files. The `agy` CLI uses your Antigravity account to look up quota when requested.

@@ -55,7 +55,7 @@ function isHighReasoningModel(model: string): boolean {
 
 export function computeCost(
   diag: Record<string, unknown>, scope: Scope, performance: Pick<PerformanceSummary, 'totalOutputTokens' | 'totalThinkingTokens'>,
-  savedTokens = 0
+  savedTokens: number | null = 0
 ): CostSummary {
   const profile = diag.modelProfile && typeof diag.modelProfile === 'object'
     ? diag.modelProfile as Record<string, unknown> : {}
@@ -112,7 +112,8 @@ export function computeCost(
     (upstreamThinkingShare > 0 || tokens(diag.thinkingTokensTotal) > 0 || thinkingTokens === 0)
     ? upstreamThinkingShare : localThinkingShare
   const thinkingBurn = scope === 'conversation' && thinkingTokens >= 30_000 && thinkingCostSharePct >= 60 && isHighReasoningModel(model)
-  const pluginSavedTokens = tokens(savedTokens)
+  // v1.22.9+ reports a local byte equivalent. Only legacy estimates support this range.
+  const pluginSavedTokens = savedTokens === null ? 0 : tokens(savedTokens)
   const freshInputTokens = uncachedInputTokens + cacheWriteTokens
   const replayTurns = freshInputTokens > 0 && cacheReadTokens > 0
     ? Math.min(cacheReadTokens / freshInputTokens, 40) : 0

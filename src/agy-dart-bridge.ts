@@ -7,12 +7,15 @@ import type { Scope } from './protocol'
 import { conversation, num, row, rows, text, type Row } from './normalize'
 
 type Route = (input: Row) => unknown
+type Watchdog = {
+  remoteDispatcher?: { send(alert: Row, options: Row): Promise<Row> }
+}
 type Sidecar = {
   registerSidecarRoutes(
     app: { config: Row; api(path: string, route: Route): void },
     options?: { safetyAuditOptions?: { disableDesktopNotify?: boolean; disableRemoteNotify?: boolean; persistState?: boolean } }
   ): void
-  getWatchdogMonitor?(options: { notifyFn: () => { ok: boolean }; remoteNotifyFn?: () => { ok: boolean } }): unknown
+  getWatchdogMonitor?(options: { notifyFn: () => { ok: boolean }; remoteNotifyFn?: (event?: Row) => Row | Promise<Row> }): Watchdog | undefined
   runAutoUpdateCycle?(options?: Row): Promise<Row>
   closeRuntimeStore?(): void
   stopWatchdogMonitor?(): void
@@ -20,6 +23,7 @@ type Sidecar = {
 export type Bridge = {
   version: string
   routeVersion?: string
+  remoteSupported?: boolean
   request(route: string, input?: Row): Promise<Row>
   requestRaw?(route: string, input?: Row): Promise<Row>
   runAutoUpdateCycle?(): Promise<Row>
@@ -73,7 +77,15 @@ export async function openBridge(pluginPath: string, persistSafetyState = true):
       return result
     }
     // The upstream sidecar owns OS notifications, remote push alerts, and keepalive delivery.
-    server.getWatchdogMonitor?.({ notifyFn: () => ({ ok: false }), remoteNotifyFn: () => ({ ok: false }) })
+    const monitor: Watchdog | undefined = server.getWatchdogMonitor?.({
+      notifyFn: () => ({ ok: false }),
+      remoteNotifyFn(event) {
+        // Route only the explicit test through upstream's validated delivery path.
+        if (event?.isTest !== true || event.eventType !== 'test') return { ok: false }
+        const { config, isTest, ...alert } = event
+        return monitor?.remoteDispatcher?.send(alert, { config, isTest }) ?? { ok: false }
+      }
+    })
     const readPackageVersion = () => readFile(join(pluginPath, 'package.json'), 'utf8')
       .then(data => text(row(JSON.parse(data)).version)).catch(() => '')
     let currentVersion = await readPackageVersion()
@@ -83,6 +95,7 @@ export async function openBridge(pluginPath: string, persistSafetyState = true):
       get version() { return currentVersion },
       // An in-place update changes the installed version while these handlers remain loaded.
       routeVersion: currentVersion,
+      remoteSupported: typeof monitor?.remoteDispatcher?.send === 'function',
       request, requestRaw, close,
       runAutoUpdateCycle: server.runAutoUpdateCycle ? async () => row(await server.runAutoUpdateCycle?.()) : undefined,
       async refreshVersion() {

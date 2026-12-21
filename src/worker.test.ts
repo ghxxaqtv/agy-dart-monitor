@@ -47,9 +47,13 @@ test('opens the companion bridge with silent notifications and reads the indexed
     await mkdir(folder, { recursive: true })
     await writeFile(join(folder, 'server.mjs'), `
       let watchdog
-      export function getWatchdogMonitor(options) { watchdog = options }
+      export function getWatchdogMonitor(options) {
+        watchdog = options
+        return { remoteDispatcher: { send(alert, opts) { return { alert, opts } } } }
+      }
       export function registerSidecarRoutes(app, { safetyAuditOptions }) {
         app.api('/api/doctor', () => ({ dbPath: ${JSON.stringify(dbPath)} }))
+        app.api('/api/trial', input => watchdog.remoteNotifyFn(input))
         app.api('/api/options', () => ({
           safetyAuditOptions, desktop: watchdog.notifyFn(), remote: watchdog.remoteNotifyFn()
         }))
@@ -66,6 +70,10 @@ test('opens the companion bridge with silent notifications and reads the indexed
         safetyAuditOptions: { disableDesktopNotify: true, disableRemoteNotify: true, persistState: false },
         desktop: { ok: false }, remote: { ok: false }
       })
+      assert.deepEqual(await bridge.requestRaw?.('trial', { eventType: 'stall', isTest: true }), { ok: false })
+      assert.deepEqual(await bridge.requestRaw?.('trial', { eventType: 'test', isTest: false }), { ok: false })
+      assert.deepEqual(await bridge.request('trial', { eventType: 'test', isTest: true, config: { enabled: false } }),
+        { alert: { eventType: 'test' }, opts: { isTest: true, config: { enabled: false } } })
       const sources = await bridge.listSources('global', { sourcesCount: 1 })
       const snapshot = normalizeSnapshot({ scope: 'global', pluginPath: root, requestedConversationId: '', conversationId: '', sources })
       assert.deepEqual(snapshot.sources, [{ id: 'source', title: 'Notes', kind: 'memory', bytes: 80, chunks: 1 }])
@@ -103,6 +111,8 @@ test('dispatches the sidecar adapter and normalizes route data through the worke
       add('safety-audit', () => ({ severity: 'ok', status: 'ok' }))
       add('toggle-active', async body => ({ ok: true, isPaused: (paused = body.paused === true) }))
       add('cutoff', body => ({ ok: true, cutoffBytes: (cutoff = Number(body.cutoff)) }))
+      add('exemptions', () => ({ ok: true }))
+      add('remote-notify', () => ({ ok: true, remoteNotify: { channel: 'bark', token: 'secret' } }))
       add('search', () => ({ totalMatches: 1, hits: [{ sourceId: 'src-1', title: 'Readme', rrfScore: .125, snippet: 'content' }] }))
       add('source-chunks', () => ({ ok: true, sourceId: 'src-1', chunks: [{ ord: 0, body: 'body', title: 'Readme' }] }))
       add('handoff', () => ({ ok: true, markdown: '# Brief', hasSafetyContext: true }))
@@ -151,6 +161,15 @@ test('dispatches the sidecar adapter and normalizes route data through the worke
       { cwd: 'D:/dev', scope: 'conversation', conversationId: id, conversationConfirmed: true })
     assert.equal(worker.posts[0]?.event, 'monitor.updated')
     assert.match(JSON.stringify(host.callsOf('statusBar.update')[0]), /CTX 18% · Warm [67]m/)
+
+    await worker.request('monitor.exemptions', { scope: 'conversation', conversationId: id, action: 'add', ext: 'LOG' })
+    assert.deepEqual(calls.find(c => c.route === 'exemptions')?.body, {
+      scope: 'conversation', conversationId: id, conversationConfirmed: true, cwd: 'D:/dev', action: 'add', ext: '.log'
+    })
+    await assert.rejects(worker.request('monitor.exemptions', { scope: 'conversation', action: 'reset' }))
+    const remote = await worker.request('monitor.remoteNotify', { action: 'get' })
+    assert.equal(remote.channel, 'bark')
+    assert.ok(!('token' in remote))
 
     const cooled = await worker.request('monitor.toggle', { target: 'active', enabled: false })
     assert.equal(cooled.protection.active, false)
@@ -745,7 +764,7 @@ test('tracks most recently active same-workspace session without bouncing back t
 
   let agents = [
     { terminalId: 't1', title: 'Old Waiting', agent: 'antigravity', sessionId: 'conv-waiting', state: 'waiting' as const, stateStartedAt: 1000 },
-    { terminalId: 't2', title: 'Recent Done', agent: 'antigravity', sessionId: 'conv-done', state: 'done' as const, stateStartedAt: 2000 }
+    { terminalId: 't2', title: 'Recent Done', agent: 'antigravity', sessionId: 'conv-done', state: 'done' as 'done' | 'working', stateStartedAt: 2000 }
   ]
   main.setBridgeFactoryForTesting(async () => ({
     version: '1.12.1', close() {}, listSources: async () => [],
@@ -923,5 +942,29 @@ test('normalizes compaction advice, idle wakeup guard, releaseChanged updates, a
   } finally {
     await worker.deactivate()
     main.setBridgeFactoryForTesting()
+  }
+})
+
+test('keeps manual-only quota locked across restarts until a successful manual retry', async () => {
+  const calls: boolean[] = []
+  const host = mockHost({ settings: { agyDartPluginPath: '__missing__' } })
+  main.setQuotaReaderForTesting(manual => {
+    calls.push(manual)
+    return manual ? { ...quotaSample, fetchedAt: Date.now() }
+      : { available: false, unavailable: true, manualOnly: true, authRequired: true, items: [], fetchedAt: 0 }
+  })
+  let worker = await mountWorker(main, { host })
+  try {
+    assert.ok((await worker.request('monitor.quota', {})).manualOnly)
+    await worker.deactivate()
+    worker = await mountWorker(main, { host })
+    assert.ok((await worker.request('monitor.quota', {})).authRequired)
+    assert.deepEqual(calls, [false])
+    assert.ok((await worker.request('monitor.quota', { forceRefresh: true })).available)
+    assert.ok((await worker.request('monitor.quota', {})).available)
+    assert.deepEqual(calls, [false, true])
+  } finally {
+    await worker.deactivate()
+    main.setQuotaReaderForTesting()
   }
 })

@@ -120,6 +120,7 @@ export type PerformanceSummary = {
   recentTurns: PerformanceTurn[]
 }
 export type QuotaItem = {
+  models?: string
   group: string
   window: string
   windowKind: 'five_hour' | 'weekly' | 'other'
@@ -127,9 +128,39 @@ export type QuotaItem = {
   usedPct: number
   resetAtTs: number | null
 }
-export type AntigravityQuota = { available: boolean; unavailable?: boolean; items: QuotaItem[]; fetchedAt: number; error?: string }
+export type AntigravityQuota = { available: boolean; manualOnly?: boolean; authRequired?: boolean; unavailable?: boolean; items: QuotaItem[]; fetchedAt: number; error?: string }
+
+export type CheckRecord = {
+  command: string; outcome: string; exitCode: number | null; firstError: string; stale: boolean
+}
+export type OutputLedger = {
+  raw: number; returned: number; net: number; indexed: number; retrieved: number
+  dedups: number; legacy: number; incomplete: number; bypasses: number; retries: number
+}
+export type ExemptionChange =
+  | { action: 'toggleCategory'; category: string; enabled: boolean }
+  | { action: 'add' | 'remove'; ext: string }
+  | { action: 'reset' }
+export const channels = ['webhook', 'feishu', 'dingtalk', 'telegram', 'bark', 'ntfy'] as const
+export type Channel = typeof channels[number]
+export const alertEvents = ['stall', 'safety_monitor', 'watermark_critical', 'keepalive_exhausted'] as const
+export type AlertEvent = typeof alertEvents[number]
+export type RemoteSettings = {
+  channel: Channel; enabled: boolean; events: AlertEvent[]; configured: boolean
+  envLocked: boolean; hasUrl: boolean; hasToken: boolean; hasTarget: boolean
+}
+export type RemoteRequest = { action: 'get' | 'test' } | {
+  action: 'save'; channel: Channel; enabled: boolean; events: AlertEvent[]
+  url?: string; token?: string; target?: string; clear?: boolean
+}
+export type FilterStatus = { path: string; exists: boolean; loaded: number; rejected: number; error: string }
+export type RuleAudit = { mode: 'upstream'; report: string } |
+  { mode: 'basic'; report: string; files: number; repeated: number; skipped: number }
 
 export type MonitorSnapshot = {
+  checks?: { latest?: CheckRecord; failures: CheckRecord[]; total: number }
+  remoteSupported?: boolean
+  exemptions?: { categories: { id: string; name: string; enabled: boolean }[]; custom: string[] }
   installed: boolean
   pluginPath: string
   error?: string
@@ -155,6 +186,7 @@ export type MonitorSnapshot = {
     bytes: number; tokens: number; percent: number
     cliFilterBytes: number; readDedupBytes: number; fastToolsBytes: number
     interceptions: number; sources: number; chunks: number
+    ledger?: OutputLedger
     idleWakeup?: IdleWakeupSummary
   }
   composition: { kind: string; tokens: number; percent: number }[]
@@ -197,6 +229,7 @@ export type HandoffResponse = {
 }
 export type ActionResponse = { ok: boolean; error?: string; deleted: number; reclaimedBytes: number }
 export type DoctorResponse = {
+  filters?: FilterStatus
   eventLoop?: { p50Ms: number; p95Ms: number; maxMs: number; lastSlowPhase: string; lastSlowMs: number; lastSlowAt: string }
   status: string
   healthy: boolean
@@ -220,6 +253,9 @@ declare module 'orca' {
     'monitor.quota': { input: { forceRefresh?: boolean }; output: AntigravityQuota }
     'monitor.exchangeRate': { input: { forceRefresh?: boolean }; output: ExchangeRate }
     'monitor.toggle': { input: Target & { target: Toggle; enabled?: boolean }; output: MonitorSnapshot }
+    'monitor.exemptions': { input: Target & ExemptionChange; output: MonitorSnapshot }
+    'monitor.remoteNotify': { input: RemoteRequest; output: RemoteSettings }
+    'monitor.audit': { input: Record<string, never>; output: RuleAudit }
     'monitor.setCutoff': { input: Target & { cutoffBytes: number }; output: MonitorSnapshot }
     'monitor.search': { input: Target & { query: string; sourceId?: string }; output: SearchResponse }
     'monitor.sourceChunks': { input: { sourceId: string }; output: SourceChunksResponse }

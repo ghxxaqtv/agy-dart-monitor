@@ -4,7 +4,9 @@ import {
   openBridge, pluginRoot, scopeOf, sidecarTarget, supportsCompactDb, supportsHandoffPrompt, supportsUpdateSource,
   workspaceConversation, workspaceCwdMatch, type Bridge, type BridgeFactory
 } from './agy-dart-bridge'
-import { readQuota, storedQuota, unavailableQuota } from './antigravity-quota'
+import { manualQuota, readQuota, storedQuota, unavailableQuota } from './antigravity-quota'
+import { exemptionBody, remoteNotify } from './controls'
+import { auditRules, globalFilters } from './rule-diagnostics'
 import { readPerformance } from './antigravity-telemetry'
 import { currencyMode, formatMoney } from './cost'
 import { DEFAULT_USD_TO_CNY, fallbackExchangeRate, FX_TTL_MS, readExchangeRate, storedExchangeRate } from './exchange-rate'
@@ -31,7 +33,7 @@ type Cached = { snapshot: MonitorSnapshot; signature: string; readAt: number }
 
 let bridgeFactory: BridgeFactory = openBridge
 let performanceReader: (id: string) => PerformanceSummary | Promise<PerformanceSummary> = readPerformance
-let quotaReader: () => AntigravityQuota | Promise<AntigravityQuota> = readQuota
+let quotaReader: (manual: boolean) => AntigravityQuota | Promise<AntigravityQuota> = readQuota
 let exchangeRateReader: () => ExchangeRate | Promise<ExchangeRate> = readExchangeRate
 let stopWorker: (() => Promise<void>) | undefined
 
@@ -86,7 +88,9 @@ export function statusFor(snapshot: MonitorSnapshot, now = Date.now(),
     ...(!installed || error ? [error || snapshot.pluginPath] : [
       'Context: ' + count(context.tokens) + ' / ' + count(context.effectiveWindowTokens ?? context.windowTokens) + ' tokens',
       'KV cache: ' + cacheText + ' · ' + (cache.hitRatePct === null ? 'hit rate unreported' : cache.hitRatePct.toFixed(1) + '% hit rate'),
-      'Saved: ' + count(savings.tokens) + ' tokens · ' + savings.percent.toFixed(1) + '%',
+      savings.ledger
+        ? 'Tool output ' + (savings.ledger.net < 0 ? 'increased by ' : 'reduced by ') + count(Math.abs(savings.ledger.net)) + ' B'
+        : 'Saved: ' + count(savings.tokens) + ' tokens · ' + savings.percent.toFixed(1) + '%',
       'Safety: ' + (safety.severity === 'none' ? safety.status || 'No active alert' : safety.severity),
       ...(cost.available ? ['Est. cost: ~' + money(cost.totalUsd) +
         (cost.savedUsd > 0 ? ' (saved ' + money(cost.savedUsd) + ')' : '')] : [])
@@ -139,13 +143,17 @@ export default function activate(orca: OrcaWorkerApi): void {
   let autoUpdateFlight: Promise<void> | undefined
 
   async function loadStoredQuota(): Promise<void> {
-    try { cachedQuota = storedQuota(await orca.storage.get(quotaStorageKey)) }
+    try {
+      const saved = await orca.storage.get(quotaStorageKey)
+      if (row(saved).manualOnly === true) lastUnavailableQuota = manualQuota(row(saved).authRequired === true)
+      else cachedQuota = storedQuota(saved)
+    }
     catch { /* Quota still works without storage. */ }
   }
 
-  async function refreshQuota(): Promise<AntigravityQuota> {
+  async function refreshQuota(manual: boolean): Promise<AntigravityQuota> {
     let result: AntigravityQuota
-    try { result = await quotaReader() }
+    try { result = await quotaReader(manual) }
     catch (error) { result = unavailableQuota(errorText(error)) }
     if (result.available) {
       quotaUnavailableUntil = 0
@@ -162,7 +170,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       lastUnavailableQuota = result
       cachedQuota = undefined
       if (!stopped) {
-        await orca.storage.delete(quotaStorageKey).catch(() => {})
+        if (result.manualOnly) await orca.storage.set(quotaStorageKey, result).catch(() => {})
+        else await orca.storage.delete(quotaStorageKey).catch(() => {})
       }
       return result
     }
@@ -307,7 +316,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       const unbound = target.scope === 'conversation' && !id && Boolean(focus.cwd) &&
         [row(watchdog.current), ...rows(watchdog.sessions, 40)].some(s =>
           s.isSubagent !== true && typeof s.cwd === 'string' && s.cwd.trim() !== '')
-      const diag = await source.request('cache-diag', sidecarTarget(target.scope, id, focus.cwd, unbound))
+      const rawDiag = await source.request('cache-diag', sidecarTarget(target.scope, id, focus.cwd, unbound))
+      // Do not expose commands or error lines from the sidecar's fallback transcript.
+      const diag = id && !unbound ? rawDiag : { ...rawDiag, checkStatus: undefined }
       id ||= conversation(diag.resolvedConversationId) ||
         (unbound ? '' : conversation(row(watchdog.ttlKeepalive).conversationId) || conversation(row(watchdog.current).conversationId))
       const stats = await source.request('stats', sidecarTarget(target.scope, id, focus.cwd, unbound && !id))
@@ -326,6 +337,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         ...base, conversationId: id, workspaceId: focus.workspaceId, workspaceName: focus.workspaceName, matchesWorkspace,
         stats, diag, watchdog, safety: report, sources, performance, version: source.version
       })
+      if (source.remoteSupported !== undefined) next.remoteSupported = source.remoteSupported
     } catch (error) {
       next = normalizeSnapshot({ ...base, conversationId: target.conversationId, workspaceId: focus.workspaceId,
         workspaceName: focus.workspaceName, installed: source !== undefined,
@@ -497,10 +509,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       await (quotaHydration ??= loadStoredQuota())
       if (quotaFlight) return quotaFlight
       if (input?.forceRefresh !== true) {
-        if (lastUnavailableQuota && Date.now() < quotaUnavailableUntil) return lastUnavailableQuota
+        if (lastUnavailableQuota && (lastUnavailableQuota.manualOnly || Date.now() < quotaUnavailableUntil)) return lastUnavailableQuota
         if (cachedQuota && Date.now() - cachedQuota.fetchedAt < quotaTtlMs) return cachedQuota
       }
-      quotaFlight = refreshQuota().finally(() => { quotaFlight = undefined })
+      quotaFlight = refreshQuota(input?.forceRefresh === true).finally(() => { quotaFlight = undefined })
       return quotaFlight
     }),
     orca.panels.handle('monitor.exchangeRate', input => exchangeRate(input?.forceRefresh === true)),
@@ -512,6 +524,13 @@ export default function activate(orca: OrcaWorkerApi): void {
         ? { paused: !input.enabled } : { enabled: input.enabled }
       return mutate(input, toggleRoutes[input.target], data)
     }, ctx.signal)),
+    orca.panels.handle('monitor.exemptions', (input, ctx) => enqueue(async () => {
+      if (!['conversation', 'app', 'global'].includes(input.scope ?? '') ||
+          (input.scope === 'conversation' && !conversation(input.conversationId))) throw new Error('Invalid exemption scope')
+      return mutate(input, 'exemptions', exemptionBody(input))
+    }, ctx.signal)),
+    orca.panels.handle('monitor.remoteNotify', async input => remoteNotify(await getBridge(), input)),
+    orca.panels.handle('monitor.audit', async () => auditRules(path, (await readFocus()).cwd)),
     orca.panels.handle('monitor.setCutoff', (input, ctx) => enqueue(async () => {
       if (!Number.isSafeInteger(input.cutoffBytes) || input.cutoffBytes < 0 || input.cutoffBytes > 64 * 1024 * 1024) {
         throw new Error('Invalid cutoff in bytes')
@@ -592,7 +611,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     }, ctx.signal)),
     orca.panels.handle('monitor.doctor', (_input, ctx) => enqueue(async () => {
       const source = await getBridge()
-      return normalizeDoctor(await source.request('doctor'), path, source.version)
+      const report = normalizeDoctor(await source.request('doctor'), path, source.version)
+      const filters = await globalFilters(path)
+      return filters ? { ...report, filters } : report
     }, ctx.signal)),
     orca.panels.handle('monitor.checkVersion', async input => {
       const mode = input?.mode === 'auto' ? 'auto' : 'manual'

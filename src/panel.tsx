@@ -4,12 +4,13 @@ import {
   Input, KeyValue, List, ListItem, Progress, RelativeTime, Row, Select, Spinner, Stack, Switch,
   Tab, Table, Tabs, Text, env, files, plugin, read, set, settings, type PanelContext, type Tone
 } from 'orca'
+import { RemotePanel, resetRemote } from './remote-panel'
 import { currencyMode, formatMoney, formatMoneyRange } from './cost'
 import { DEFAULT_USD_TO_CNY } from './exchange-rate'
 import { isGreetingMode, isUpdateSource, type HandoffGreetingMode, type UpdateOptions, type UpdateSource } from './protocol'
 import type {
   AntigravityQuota, CacheWarmth, CostSummary, CurrencyMode, DoctorResponse, ExchangeRate, HandoffResponse, MonitorSnapshot, Scope, SearchResponse,
-  SourceChunksResponse, Toggle, UpstreamVersionInfo
+  ExemptionChange, RuleAudit, SourceChunksResponse, Toggle, UpstreamVersionInfo
 } from './protocol'
 
 const state = atom<MonitorSnapshot | null>(null)
@@ -36,6 +37,9 @@ const results = atom<SearchResponse | null>(null)
 const chunks = atom<SourceChunksResponse | null>(null)
 const handoff = atom<HandoffResponse | null>(null)
 const customGreeting = atom<string | null>(null)
+const extension = atom('')
+const resetExemptions = atom(false)
+const audit = atom<RuleAudit | null>(null)
 const doctor = atom<DoctorResponse | null>(null)
 const confirm = atom<'maintenance' | 'purge' | null>(null)
 
@@ -91,7 +95,15 @@ function updateSnapshot(next: MonitorSnapshot): void {
       .catch(showError)
     return
   }
-  if (previous?.pluginPath !== next.pluginPath) set(doctor, null)
+  if (previous?.pluginPath !== next.pluginPath) {
+    set(doctor, null)
+    resetRemote()
+  }
+  if (previous?.pluginPath !== next.pluginPath || previous?.workspaceId !== next.workspaceId) set(audit, null)
+  if (previous?.pluginPath !== next.pluginPath || previous?.scope !== next.scope || previous?.conversationId !== next.conversationId) {
+    set(extension, '')
+    set(resetExemptions, false)
+  }
   if (previous?.pluginPath !== next.pluginPath || previous?.handoffGreeting?.mode !== next.handoffGreeting?.mode ||
       previous?.handoffGreeting?.custom !== next.handoffGreeting?.custom) {
     set(customGreeting, null)
@@ -137,7 +149,7 @@ async function refreshQuota(forceRefresh: boolean, signal?: AbortSignal): Promis
   set(quotaBusy, true)
   set(quotaError, '')
   try {
-    const next = await plugin.request('monitor.quota', { forceRefresh }, { signal, timeoutMs: 35_000 })
+    const next = await plugin.request('monitor.quota', { forceRefresh }, { signal, timeoutMs: 40_000 })
     if (signal?.aborted) return
     if (next.available || next.unavailable || !read(quota)?.available) set(quota, next)
     set(quotaError, next.error ?? '')
@@ -263,6 +275,7 @@ async function updateUpstream(targetVersion: string) {
           recheckAfter = true
         }
       } else {
+        if (res.reason === 'noVerifiedAsset') throw new Error(missingAssetText())
         throw new Error(res.error || l('Upstream update failed.', '上游插件更新失败。'))
       }
     } else {
@@ -394,7 +407,10 @@ function cleanup(action: 'maintenance' | 'purge') {
   })
 }
 
+const missingAssetText = () => l('No verified update package is available. Try again later.', '暂时没有通过签名和哈希校验的更新包，请稍后再试。')
+
 function versionErrorText(info: UpstreamVersionInfo): string {
+  if (info.reason === 'noVerifiedAsset') return missingAssetText()
   if (info.reason === 'rateLimit') return l('GitHub API rate limit reached; try again later.', 'GitHub API 触发限流，请稍后再试。')
   if (info.reason === 'timeout') return l('Update check timed out.', '检查更新超时。')
   if (info.reason === 'network') return l('Network error while checking updates.', '检查更新时网络异常。')
@@ -519,6 +535,8 @@ function QuotaCard() {
                 <Text size="sm" weight="medium">{label}</Text>
                 <Badge tone={item.remainingPct >= 50 ? 'success' : item.remainingPct >= 20 ? 'warning' : 'danger'}>{pct(item.remainingPct) + l(' left', ' 剩余')}</Badge>
               </Row>
+              {item.models && data.items[index - 1]?.group !== item.group &&
+                <Text muted size="xs">{item.models}</Text>}
               <Progress label={label + l(' remaining', '剩余')} labelHidden value={item.remainingPct} />
               <Text muted size="xs">{item.resetAtTs ? <>{l('Resets', '重置')} <RelativeTime at={item.resetAtTs} /></> : l('Not started', '未开始')}</Text>
             </Stack>
@@ -526,13 +544,16 @@ function QuotaCard() {
         })}
         {!data?.items.length && (loading ? <Spinner label={l('Loading quota…', '正在加载额度…')} />
           : <Text muted>{l('Antigravity quota is unavailable.', '暂无 Antigravity 额度数据。')}</Text>)}
-        {problem && <Text size="xs" muted>{l('Quota refresh failed', '额度刷新失败')} · {problem}</Text>}
+        {data?.manualOnly ? <Text size="xs">{data.authRequired
+          ? l('Run agy login, then refresh manually. Automatic quota queries are paused.', '请先运行 agy login，再手动刷新。自动查询已暂停。')
+          : l('Refresh manually or upgrade agy to 1.5.28+ for automatic queries.', '请手动刷新，或升级至 agy 1.5.28 及以上以自动查询。')}</Text>
+          : problem && <Text size="xs" muted>{l('Quota refresh failed', '额度刷新失败')} · {problem}</Text>}
       </Stack>
     </Card>
   )
 }
 
-function EstimatedCost({ cost }: { cost: CostSummary }) {
+function EstimatedCost({ cost, localOutput }: { cost: CostSummary; localOutput: boolean }) {
   const mode = read(currency)
   const fx = read(exchangeRate)
   const usdToCny = fx?.usdToCny ?? DEFAULT_USD_TO_CNY
@@ -574,11 +595,11 @@ function EstimatedCost({ cost }: { cost: CostSummary }) {
             tone: cost.thinkingBurn ? 'warning' as const : 'neutral' as const }] : []),
           { label: l('Saved by cache', '缓存节省'), value: money(cost.savedUsd) + ' · ' + pct(cost.savedPct),
             tone: cost.savedUsd > 0 ? 'success' : 'neutral' },
-          { label: l('Saved by plugin', '插件节省'),
+          ...(!localOutput ? [{ label: l('Saved by plugin', '插件节省'),
             value: cost.pluginSavedTokens > 0
               ? '~' + moneyRange(cost.pluginSavedLowUsd, cost.pluginSavedHighUsd) + ' · ' + count(cost.pluginSavedTokens) : '—',
-            tone: cost.pluginSavedLowUsd > 0 ? 'success' : 'neutral' },
-          ...(cost.pluginSavedTokens > 0 ? [{ label: l('Est. without plugin', '未装插件约花费'),
+            tone: (cost.pluginSavedLowUsd > 0 ? 'success' : 'neutral') as Tone }] : []),
+          ...(!localOutput && cost.pluginSavedTokens > 0 ? [{ label: l('Est. without plugin', '未装插件约花费'),
             value: '~' + moneyRange(cost.totalUsd + cost.pluginSavedLowUsd, cost.totalUsd + cost.pluginSavedHighUsd) }] : []),
           ...(cost.wastedUsd > 0
             ? [{ label: l('Cache bust waste', '缓存失效浪费'), value: money(cost.wastedUsd), tone: 'warning' as const }] : [])
@@ -587,7 +608,7 @@ function EstimatedCost({ cost }: { cost: CostSummary }) {
           {l('Reference API pricing', '参考 API 定价') + ' · ' + price(cost.inputPer1M) + ' / ' +
             price(cost.outputPer1M) + l(' per 1M', ' / 百万词元') + basis}
         </Text>
-        {cost.pluginSavedTokens > 0 && <Text size="xs" muted>
+        {!localOutput && cost.pluginSavedTokens > 0 && <Text size="xs" muted>
           {l('Plugin savings range: 1× uncached input to multi-turn cache replay.', '插件节省口径：首次未缓存输入（下限）~ 按当前缓存复用率估算的多轮节省（上限）。')}
         </Text>}
         {mode !== 'USD' && <Text size="xs" muted>{'1 USD = ' + usdToCny + ' CNY · '}
@@ -596,6 +617,29 @@ function EstimatedCost({ cost }: { cost: CostSummary }) {
       </Stack> : <Text muted>{l('No token usage recorded yet.', '暂无词元用量记录。')}</Text>}
     </Collapsible>
   )
+}
+
+function CheckCard({ checks }: { checks: NonNullable<MonitorSnapshot['checks']> }) {
+  const { latest, failures, total } = checks
+  const result = (entry: typeof failures[number]) => {
+    const label = entry.outcome === 'pass' ? l('Passed', '通过') : entry.outcome === 'fail' ? l('Failed', '失败')
+      : entry.outcome === 'timeout' ? l('Timeout', '超时') : entry.outcome
+    return label + (entry.exitCode === null ? '' : l(' · exit ', ' · 退出码 ') + entry.exitCode) +
+      (entry.stale ? l(' · stale', ' · 已过期') : '')
+  }
+  return <Collapsible title={l('Session checks', '会话检查')}
+    description={total ? count(total) + l(' unresolved', ' 项未解决') : latest ? result(latest) : ''}>
+    <Stack gap="xs">
+      {latest && <Text size="sm">{l('Latest', '最近检查') + ' · ' + result(latest) + ' · ' + latest.command}</Text>}
+      {failures.map((entry, i) => <Callout key={i} tone="warning" title={result(entry)}>
+        <Stack gap="xs">
+          <Text size="sm">{entry.command}</Text>
+          {entry.firstError && <Text size="xs">{entry.firstError}</Text>}
+        </Stack>
+      </Callout>)}
+      {total > failures.length && <Text muted>{l('Showing the first 5 failures.', '仅显示前 5 项失败。')}</Text>}
+    </Stack>
+  </Collapsible>
 }
 
 function Overview({ data }: { data: MonitorSnapshot }) {
@@ -645,6 +689,7 @@ function Overview({ data }: { data: MonitorSnapshot }) {
             handoff: true
           }
         : null
+  const ledger = savings.ledger
   const idle = savings.idleWakeup
   const idleParts = idle ? [
     ...(idle.blocked > 0 ? [count(idle.blocked) + l(' blocked', ' 次拦截')] : []),
@@ -744,7 +789,7 @@ function Overview({ data }: { data: MonitorSnapshot }) {
           )}
         </Stack>
       </Card>
-      <EstimatedCost cost={data.cost} />
+      <EstimatedCost cost={data.cost} localOutput={!!ledger} />
       <Card title={l('Session Performance', '会话性能')}>
         {performance.available && latest ? <KeyValue items={[
           { label: l('TTFT', '首字延迟'), value: withAverage(duration(latest.ttftMs), duration(performance.avgTtftMs)) },
@@ -754,14 +799,26 @@ function Overview({ data }: { data: MonitorSnapshot }) {
           { label: l('Output / Thinking', '输出 / 推理词元'), value: count(performance.totalOutputTokens) + ' / ' + count(performance.totalThinkingTokens) }
         ]} /> : <Text muted>{l('No session performance data yet.', '暂无本会话性能数据。')}</Text>}
       </Card>
+      {data.checks && <CheckCard checks={data.checks} />}
       <QuotaCard />
-      <Card title={l('Token & Noise Savings', '词元节省与降噪')}>
+      <Card title={ledger ? l('Measured tool output', '工具输出实测') : l('Token & Noise Savings', '词元节省与降噪')}>
         <KeyValue items={[
-          { label: l('Kept out of context', '已拦截上下文'), value: bytes(savings.bytes) },
-          { label: l('Estimated tokens saved', '估算节省词元'), value: count(savings.tokens) },
-          { label: l('Savings', '节省比例'), value: pct(savings.percent) },
+          ...(ledger ? [
+            { label: l('Measured raw → returned', '实测原始 → 实际返回'), value: bytes(ledger.raw) + ' → ' + bytes(ledger.returned) },
+            { label: ledger.net < 0 ? l('Net increase', '输出净增') : l('Net reduction', '输出净减'),
+              value: bytes(Math.abs(ledger.net)), tone: (ledger.net < 0 ? 'warning' : 'neutral') as Tone },
+            { label: l('Token equivalent', '净减折合词元'), value: count(savings.tokens) },
+            { label: l('Indexed / retrieved', '已索引 / 回查'), value: bytes(ledger.indexed) + ' / ' + bytes(ledger.retrieved) },
+            { label: l('Deduplicated reads', '读取去重次数'), value: count(ledger.dedups) },
+            { label: l('Bypasses / guard retries', '绕过 / 守卫重试'), value: count(ledger.bypasses) + ' / ' + count(ledger.retries) },
+            { label: l('Unmetered legacy / incomplete', '历史未计量 / 计量不完整'), value: count(ledger.legacy) + ' / ' + count(ledger.incomplete) }
+          ] : [
+            { label: l('Kept out of context', '已拦截上下文'), value: bytes(savings.bytes) },
+            { label: l('Estimated tokens saved', '估算节省词元'), value: count(savings.tokens) },
+            { label: l('Read dedup', '读取去重'), value: bytes(savings.readDedupBytes) }
+          ]),
+          ...(!ledger || ledger.net > 0 ? [{ label: l('Savings', '节省比例'), value: pct(savings.percent) }] : []),
           { label: l('CLI filter', 'CLI 过滤'), value: bytes(savings.cliFilterBytes) },
-          { label: l('Read dedup', '读取去重'), value: bytes(savings.readDedupBytes) },
           { label: l('Fast tools', '快速工具'), value: bytes(savings.fastToolsBytes) },
           { label: l('Interceptions', '拦截次数'), value: count(savings.interceptions) },
           { label: l('Indexed sources / chunks', '索引源 / 分片'), value: count(savings.sources) + ' / ' + count(savings.chunks) },
@@ -771,6 +828,7 @@ function Overview({ data }: { data: MonitorSnapshot }) {
             tone: (idle.blocked > 0 ? 'success' : 'neutral') as Tone
           }] : [])
         ]} />
+        {ledger && <Text muted size="xs">{l('4 bytes ≈ 1 token. Local output changes cannot predict billing.', '按 4 字节约合 1 个词元，仅衡量本地输出变化，无法推算账单节省。')}</Text>}
       </Card>
       <Collapsible title={l('Context Composition', '上下文组成')}>
         {data.composition.length > 0 ? <KeyValue items={data.composition.map(c => ({
@@ -922,6 +980,68 @@ function Search({ data }: { data: MonitorSnapshot }) {
   )
 }
 
+function Exemptions({ settings, disabled }: { settings: NonNullable<MonitorSnapshot['exemptions']>; disabled: boolean }) {
+  const labels: Record<string, string> = { images: '图片', documents: '文档', code: '源代码', models3d: '三维模型',
+    music: '音频', video: '视频', archives: '压缩包' }
+  const change = (input: ExemptionChange) => run('exemptions', async () => {
+    set(resetExemptions, false)
+    const response = await plugin.request('monitor.exemptions', { ...operationTarget(), ...input })
+    updateMutation(response)
+    if (input.action === 'add' || input.action === 'reset') set(extension, '')
+  })
+  return <Collapsible title={l('Read cutoff exemptions', '文件截断豁免')}
+    onChange={() => set(resetExemptions, false)}>
+    <Stack gap="xs">
+      <Text muted size="xs">{l('Enabled types bypass the read cutoff in this scope.', '开启的文件类型在当前范围内免于读取截断。')}</Text>
+      {settings.categories.map(c => <Switch key={c.id} checked={c.enabled} disabled={disabled}
+        label={l(c.name, labels[c.id] ?? c.name)}
+        onChange={enabled => change({ action: 'toggleCategory', category: c.id, enabled })} />)}
+      <Input label={l('Custom extension', '自定义后缀')} placeholder=".log" maxLength={33}
+        value={read(extension)} disabled={disabled} onChange={value => set(extension, value)} />
+      <Row gap="xs" wrap>
+        <Button size="sm" disabled={disabled || !read(extension).trim()}
+          onPress={() => change({ action: 'add', ext: read(extension) })}>{l('Add extension', '添加后缀')}</Button>
+        {settings.custom.map(ext => <Button key={ext} size="sm" variant="outline" disabled={disabled}
+          onPress={() => change({ action: 'remove', ext })}>{l('Remove ', '移除 ') + ext}</Button>)}
+      </Row>
+      <Button size="sm" variant="ghost" disabled={disabled}
+        onPress={() => read(resetExemptions) ? change({ action: 'reset' }) : set(resetExemptions, true)}>
+        {read(resetExemptions) ? l('Confirm reset and clear extensions', '确认重置并清空后缀') : l('Reset exemptions', '重置豁免')}
+      </Button>
+    </Stack>
+  </Collapsible>
+}
+
+function RuleDiagnostics({ disabled }: { disabled: boolean }) {
+  const filters = read(doctor)?.filters
+  const result = read(audit)
+  return <Collapsible title={l('Rules and skills', '规则与技能')}>
+    <Stack gap="xs">
+      {filters && <>
+        <Text weight="medium">{l('Global filters', '全局过滤规则')}</Text>
+        <Text muted size="xs">{filters.path}</Text>
+        <Text size="sm">{filters.error || (filters.exists
+          ? count(filters.loaded) + l(' loaded · ', ' 条已加载 · ') + count(filters.rejected) + l(' rejected', ' 条被拒绝')
+          : l('No custom filters file.', '未找到自定义过滤规则文件。'))}</Text>
+      </>}
+      <Text muted size="xs">{l('Read-only local scan of this workspace. No model calls.', '只读扫描当前工作区，不调用模型。')}</Text>
+      <Button variant="outline" size="sm" disabled={disabled} onPress={() => run('audit', async () => {
+        const current = read(state)
+        set(audit, null)
+        const report = await plugin.request('monitor.audit', {}, { timeoutMs: 20_000 })
+        if (current?.workspaceId === read(state)?.workspaceId && current?.pluginPath === read(state)?.pluginPath) set(audit, report)
+      })}>{l('Audit workspace rules', '工作区规则体检')}</Button>
+      {result?.mode === 'basic' && <>
+        <Text size="sm">{l('Basic scan · ', '基础扫描 · ') + count(result.files) + l(' files · ', ' 个文件 · ') +
+          count(result.repeated) + l(result.repeated === 1 ? ' repeated line · ' : ' repeated lines · ', ' 行重复 · ') +
+          count(result.skipped) + l(' skipped', ' 项跳过')}</Text>
+        <Text muted size="xs">{l('harness-audit unavailable. × counts repeated lines of 32+ characters.', '未安装 harness-audit，× 表示至少 32 个字符的重复行数。')}</Text>
+      </>}
+      {!!result?.report && <CodeView code={result.report} language="markdown" maxHeight="md" wrap />}
+    </Stack>
+  </Collapsible>
+}
+
 function Controls({ data }: { data: MonitorSnapshot }) {
   const diagnostic = read(doctor)
   const loop = diagnostic?.eventLoop
@@ -955,6 +1075,9 @@ function Controls({ data }: { data: MonitorSnapshot }) {
             })} />
         </Stack>
       </Card>
+      {data.exemptions && <Exemptions settings={data.exemptions} disabled={scopedDisabled} />}
+      {data.remoteSupported && <RemotePanel l={l} />}
+      <RuleDiagnostics disabled={disabled} />
       <Card title={l('Maintenance', '维护')}>
         <Stack gap="xs">
           {armed && <Callout tone={armed === 'purge' ? 'danger' : 'warning'} title={l('Confirm cleanup', '确认清理')}>
@@ -1116,6 +1239,10 @@ export default function Panel() {
           <UpdateBanners data={data} />
           <Alerts data={data} />
           <Tabs label={l('Monitor sections', '监控页面')} value={tabValue} onChange={value => {
+            if (value !== 'controls') {
+              resetRemote()
+              set(resetExemptions, false)
+            }
             set(tab, value)
             set(confirm, null)
             if (value === 'controls' && !read(doctor)) void refreshDoctor()

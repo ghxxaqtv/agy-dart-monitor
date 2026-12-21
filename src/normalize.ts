@@ -1,6 +1,6 @@
 
 import type {
-  CacheWarmth, CompactAdvice, DoctorResponse, HandoffMode, HandoffResponse, IdleWakeupSummary, MonitorSnapshot,
+  CacheWarmth, CheckRecord, CompactAdvice, DoctorResponse, HandoffMode, HandoffResponse, IdleWakeupSummary, MonitorSnapshot,
   PerformanceSummary, SafetySeverity, Scope, SearchResponse, Session, SourceChunksResponse, UpstreamAutoUpdate,
   UpstreamUpdateResult, UpstreamVersionInfo
 } from './protocol'
@@ -98,6 +98,40 @@ export function normalizeGreeting(value: unknown): HandoffGreeting | undefined {
   }
 }
 
+function checkRecord(value: unknown): CheckRecord | undefined {
+  const entry = row(value)
+  const outcome = snapshotText(entry.outcome, 32)
+  if (!outcome) return
+  return {
+    outcome, command: snapshotText(entry.command || entry.name || entry.summaryHeader, 160),
+    exitCode: typeof entry.exitCode === 'number' && Number.isSafeInteger(entry.exitCode) ? entry.exitCode : null,
+    firstError: snapshotText(entry.firstErrorLine || entry.errorExcerpt, 192).split(/\r?\n/)[0] || '',
+    stale: entry.stale === true
+  }
+}
+
+function sessionChecks(diag: Row, id: string): MonitorSnapshot['checks'] {
+  if (!id || diag.transcriptFound === false || diag.conversationConfirmed === false ||
+      (diag.resolvedConversationId && diag.resolvedConversationId !== id) ||
+      (diag.conversationId && diag.conversationId !== id)) return
+  const status = row(diag.checkStatus)
+  const latest = checkRecord(status.latestCheck)
+  const failures = rows(status.unresolvedFailures, 5).flatMap(record => checkRecord(record) ?? [])
+  const total = Array.isArray(status.unresolvedFailures) ? status.unresolvedFailures.length : 0
+  if (latest || failures.length) return { ...(latest ? { latest } : {}), failures, total }
+}
+
+function exemptions(stats: Row): MonitorSnapshot['exemptions'] {
+  const active = stats.exemptCategories
+  if (!Array.isArray(active) || !Array.isArray(stats.fileCategories)) return
+  const categories = rows(stats.fileCategories, 12).map(c => ({
+    id: snapshotText(c.id, 32), name: snapshotText(c.name, 48), enabled: active.includes(c.id)
+  })).filter(c => c.id)
+  const custom = Array.isArray(stats.customExtensions)
+    ? stats.customExtensions.slice(0, 48).map(ext => snapshotText(ext, 33)).filter(Boolean) : []
+  return { categories, custom }
+}
+
 export function normalizeSnapshot({
   pluginPath, scope, requestedConversationId, conversationId, workspaceId = '', workspaceName = '',
   matchesWorkspace, stats = {}, diag = {},
@@ -165,9 +199,18 @@ export function normalizeSnapshot({
     compositionRows.push({ kind: 'subagents', tokens: num(subagents.subagentTrafficEstTokens), percent: num(subagents.subagentSharePct) })
   }
 
-  const saved = stats.keptOutBytes === undefined
+  const ledger = typeof stats.netBytes === 'number' || stats.tokenEstimate !== undefined ? {
+    raw: num(stats.totalRawBytes), returned: num(stats.totalReturnedBytes),
+    net: typeof stats.netBytes === 'number' ? num(stats.netBytes) : num(stats.totalRawBytes) - num(stats.totalReturnedBytes),
+    indexed: num(breakdown.indexedBytes), retrieved: num(breakdown.retrievedBytes),
+    dedups: num(breakdown.dedups), legacy: num(breakdown.legacyCalls), incomplete: num(breakdown.incompleteCalls),
+    bypasses: num(breakdown.bypasses), retries: num(breakdown.guardRetries)
+  } : undefined
+  const checks = scope === 'conversation' ? sessionChecks(diag, conversationId) : undefined
+  const exempt = exemptions(stats)
+  const saved = ledger ? Math.max(0, ledger.net) : stats.keptOutBytes === undefined
     ? Math.max(0, num(stats.totalRawBytes) - num(stats.totalReturnedBytes)) : num(stats.keptOutBytes)
-  const savedTokens = stats.tokensKeptOut === undefined ? Math.round(saved / 4) : num(stats.tokensKeptOut)
+  const savedTokens = ledger && ledger.net <= 0 ? 0 : stats.tokensKeptOut === undefined ? Math.round(saved / 4) : num(stats.tokensKeptOut)
   const shortGap = row(diag.shortGapColdSummary)
   const keepalive = row(diag.ttlKeepalive)
   const wdKeepalive = row(watchdog.ttlKeepalive)
@@ -218,8 +261,11 @@ export function normalizeSnapshot({
       shortCliffSkipped: Boolean(keepalive.shortCliffSkip || wdKeepalive.shortCliffSkip)
     },
     performance: { ...performance, recentTurns: performance.recentTurns.slice(-recentPerformanceLimit) },
-    cost: computeCost(diag, scope, performance, savedTokens),
+    ...(checks ? { checks } : {}),
+    ...(exempt ? { exemptions: exempt } : {}),
+    cost: computeCost(diag, scope, performance, ledger ? null : savedTokens),
     savings: {
+      ...(ledger ? { ledger } : {}),
       bytes: saved,
       tokens: savedTokens,
       percent: percent(stats.savingsPercent === undefined ? contextPercent(saved, num(stats.totalRawBytes)) : num(stats.savingsPercent)),
@@ -281,7 +327,7 @@ export function normalizeVersionInfo(data: Row, fallbackCurrent = ''): UpstreamV
   const status: UpstreamVersionInfo['status'] = rawStatus === 'current' || rawStatus === 'update' || rawStatus === 'error'
     ? rawStatus : 'idle'
   return {
-    status,
+    status: data.reason === 'noVerifiedAsset' ? 'error' : status,
     currentVersion: text(data.currentVersion, 48) || text(fallbackCurrent, 48),
     latestVersion: text(data.latestVersion, 48),
     releaseTag: text(data.releaseTag, 48),
